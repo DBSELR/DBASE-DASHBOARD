@@ -260,6 +260,7 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
       let usedSessions = Number(res.data?.usedSessions || 0);
       let permUsedMinutes = Number(res.data?.used || 0);
       let permBalanceMinutes = Number(res.data?.balance || 0);
+      let permLopCount = 0;
 
       if (finalCategory === "Permission" && targetDate) {
         const targetMoment = moment(targetDate);
@@ -471,6 +472,14 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
           const totalPermAllocated = basePermAllocated + currMonthOT + carryForwardOT;
 
           if (Array.isArray(permListRes?.data)) {
+            permLopCount = permListRes.data.filter((row: any) => {
+              const status = String(row?.L_status || row?.Status || (Array.isArray(row) ? row[7] : "") || "").toLowerCase();
+              if (status === "rejected" || status === "cancelled") return false;
+              const cat = String(row?.LeaveCategory || row?.leaveCategory || (Array.isArray(row) ? row[11] : "") || "").toLowerCase();
+              const rem = String(row?.Remarks || row?.remarks || (Array.isArray(row) ? (row[10] || row[9] || row[5]) : "") || "").toLowerCase();
+              return cat.includes("lop") || rem.includes("converted to lop");
+            }).length;
+
             // Count unique permission sessions for the month (excluding split secondary records)
             const count = permListRes.data.filter((row: any) => {
               const rem = String(row?.Remarks || (Array.isArray(row) ? (row[10] || row[9] || row[5]) : "") || "").toLowerCase();
@@ -498,6 +507,16 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
             return isPerm && !rem.includes("converted to lop");
           }).length;
           usedSessions = Math.max(usedSessions, monthPerms);
+          permLopCount = existingDates.filter((item: any) => {
+            if (!item?.date || !item.date.startsWith(monthIso)) return false;
+            const isPerm =
+              String(item.leaveMode).toLowerCase() === "permission" ||
+              String(item.lType).toLowerCase() === "permission" ||
+              String(item.leaveCategory).toLowerCase() === "permission";
+            const cat = String(item.leaveCategory || "").toLowerCase();
+            const rem = String(item.remarks || "").toLowerCase();
+            return isPerm && (cat.includes("lop") || rem.includes("converted to lop"));
+          }).length;
         }
       }
 
@@ -509,6 +528,7 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
         usedSessions: displayedUsedSessions,
         actualUsedSessions: usedSessions,
         maxSessions: maxSessions,
+        permLopCount: finalCategory === "Permission" ? permLopCount : 0,
       });
 
     } catch (err) {
@@ -881,7 +901,7 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
     const fromFormatted = fmtDMY(overrideFrom || startDate);
     const toFormatted = isSingle
       ? fromFormatted
-      : fmtDMY(overrideTo || (overrideFrom || startDate));
+      : fmtDMY(overrideTo || (overrideFrom ? overrideFrom : endDate || startDate));
 
     const finalPermTime =
       requestType === "Permission"
@@ -1349,34 +1369,41 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
         className="small-datetime-modal"
         onDidDismiss={() => setStartModal(false)}
       >
-        <IonDatetime
-          presentation="date"
-          preferWheel={true}
-          showDefaultButtons={true}
-          doneText="Done"
-          cancelText="Cancel"
-          value={startDate || undefined}
-          min={unlockRange.approved ? unlockRange.fromDate : new Date().toISOString().split("T")[0]}
-          max={
-            (leaveMode === "Leave" && leaveCategory === "Casual") || leaveMode === "Forenoon" || leaveMode === "Afternoon"
-              ? moment().add(1, "month").endOf("month").format("YYYY-MM-DD")
-              : `${new Date().getFullYear() + 1}-12-31`
-          }
-          isDateEnabled={(dateString) => {
-            const date = dateString.split("T")[0];
-            const today = new Date().toISOString().split("T")[0];
-            if (unlockRange.approved && date === unlockRange.fromDate) return true;
-            return date >= today;
-          }}
-          onIonChange={(e) => {
-            const value = e.detail.value;
-            if (value) {
-              const selected = String(value).split("T")[0];
-              setStartDate(selected);
-              setEndDate("");
+        {startModal && (
+          <IonDatetime
+            presentation="date"
+            preferWheel={true}
+            showDefaultButtons={true}
+            doneText="Done"
+            cancelText="Cancel"
+            value={
+              startDate ||
+              (unlockRange.approved && unlockRange.fromDate
+                ? unlockRange.fromDate
+                : new Date().toISOString().split("T")[0])
             }
-          }}
-        />
+            min={unlockRange.approved ? unlockRange.fromDate : new Date().toISOString().split("T")[0]}
+            max={
+              (leaveMode === "Leave" && leaveCategory === "Casual") || leaveMode === "Forenoon" || leaveMode === "Afternoon"
+                ? moment().add(1, "month").endOf("month").format("YYYY-MM-DD")
+                : `${new Date().getFullYear() + 1}-12-31`
+            }
+            isDateEnabled={(dateString) => {
+              const date = dateString.split("T")[0];
+              const today = new Date().toISOString().split("T")[0];
+              if (unlockRange.approved && date === unlockRange.fromDate) return true;
+              return date >= today;
+            }}
+            onIonChange={(e) => {
+              const value = e.detail.value;
+              if (value) {
+                const selected = String(value).split("T")[0];
+                setStartDate(selected);
+                setEndDate((prev) => (prev && prev >= selected ? prev : null));
+              }
+            }}
+          />
+        )}
       </IonModal>
 
       {/* ── END DATE MODAL ── */}
@@ -1386,40 +1413,43 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
         onDidDismiss={() => setEndModal(false)}
       >
         <div className="datetime-card">
-          <IonDatetime
-            presentation="date"
-            preferWheel={true}
-            showDefaultButtons={true}
-            doneText="Done"
-            cancelText="Cancel"
-            value={endDate || undefined}
-            min={
-              startDate === unlockRange.fromDate
-                ? unlockRange.fromDate
-                : (startDate || new Date().toISOString().split("T")[0])
-            }
-            max={
-              startDate === unlockRange.fromDate
-                ? unlockRange.toDate
-                : ((leaveMode === "Leave" && leaveCategory === "Casual") || leaveMode === "Forenoon" || leaveMode === "Afternoon")
-                  ? moment().add(1, "month").endOf("month").format("YYYY-MM-DD")
-                  : `${new Date().getFullYear() + 1}-12-31`
-            }
-            isDateEnabled={(dateString) => {
-              const date = dateString.split("T")[0];
-              const today = new Date().toISOString().split("T")[0];
-              if (startDate === unlockRange.fromDate) {
-                return date >= unlockRange.fromDate && date <= unlockRange.toDate;
+          {endModal && (
+            <IonDatetime
+              key={`end-${startDate || "none"}`}
+              presentation="date"
+              preferWheel={true}
+              showDefaultButtons={true}
+              doneText="Done"
+              cancelText="Cancel"
+              value={endDate || startDate || new Date().toISOString().split("T")[0]}
+              min={
+                startDate === unlockRange.fromDate
+                  ? unlockRange.fromDate
+                  : (startDate || new Date().toISOString().split("T")[0])
               }
-              return date >= (startDate || today);
-            }}
-            onIonChange={(e) => {
-              const value = e.detail.value;
-              if (value) {
-                setEndDate(String(value).split("T")[0]);
+              max={
+                startDate === unlockRange.fromDate
+                  ? unlockRange.toDate
+                  : ((leaveMode === "Leave" && leaveCategory === "Casual") || leaveMode === "Forenoon" || leaveMode === "Afternoon")
+                    ? moment().add(1, "month").endOf("month").format("YYYY-MM-DD")
+                    : `${new Date().getFullYear() + 1}-12-31`
               }
-            }}
-          />
+              isDateEnabled={(dateString) => {
+                const date = dateString.split("T")[0];
+                const today = new Date().toISOString().split("T")[0];
+                if (startDate === unlockRange.fromDate) {
+                  return date >= unlockRange.fromDate && date <= unlockRange.toDate;
+                }
+                return date >= (startDate || today);
+              }}
+              onIonChange={(e) => {
+                const value = e.detail.value;
+                if (value) {
+                  setEndDate(String(value).split("T")[0]);
+                }
+              }}
+            />
+          )}
         </div>
       </IonModal>
 
@@ -1442,6 +1472,27 @@ const LeaveForm: React.FC<{ defaultType?: string }> = ({ defaultType }) => {
           <h3 className="lf-v2-lop-title">Confirmation</h3>
 
           <p className="lf-v2-lop-msg">{lopMessage}</p>
+
+          {requestType === "Permission" && (Number(balance?.permLopCount || 0) >= 1) && (() => {
+            const getOrdinal = (n: number) => {
+              const mod10 = n % 10;
+              const mod100 = n % 100;
+              return mod10 === 1 && mod100 !== 11 ? "st" : mod10 === 2 && mod100 !== 12 ? "nd" : mod10 === 3 && mod100 !== 13 ? "rd" : "th";
+            };
+            const slipNumber = Number(balance?.permLopCount || 0);
+            const lopNumber = slipNumber + 1;
+            return (
+              <div className="lf-v2-yellow-slip-box">
+                <div className="lf-v2-yellow-slip-header">
+                  <IonIcon icon={alertCircleOutline} className="lf-v2-yellow-slip-icon" />
+                  <span className="lf-v2-yellow-slip-title">YELLOW SLIP</span>
+                </div>
+                <span className="lf-v2-yellow-slip-sub">
+                  {lopNumber}{getOrdinal(lopNumber)} LOP Permission • {slipNumber}{getOrdinal(slipNumber)} Yellow Slip will be issued
+                </span>
+              </div>
+            );
+          })()}
 
           <div className="lf-v2-lop-actions">
             <button

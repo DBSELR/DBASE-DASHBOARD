@@ -224,10 +224,25 @@ const AMClogDashboard: React.FC = () => {
     fetchAmcClients();
   }, []);
 
+  // Normalize any date value to local YYYY-MM-DD without UTC timezone shift
+  const toLocalDateStr = (val?: string | Date | null): string => {
+    if (!val) return "";
+    if (typeof val === "string") {
+      const m = val.trim().match(/^(\d{4}-\d{2}-\d{2})(?:$|T00:00:00(?:\.0+)?$)/);
+      if (m) return m[1];
+    }
+    const d = val instanceof Date ? val : new Date(val);
+    if (isNaN(d.getTime())) return "";
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+
   // Format Dates helper (e.g. 01-Oct-26)
   const formatDate = (dateStr?: string | null) => {
     if (!dateStr) return "--";
-    const d = new Date(dateStr);
+    const localStr = toLocalDateStr(dateStr);
+    const d = localStr
+      ? new Date(Number(localStr.slice(0, 4)), Number(localStr.slice(5, 7)) - 1, Number(localStr.slice(8, 10)))
+      : new Date(dateStr);
     if (isNaN(d.getTime())) return String(dateStr);
     const day = String(d.getDate()).padStart(2, "0");
     const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -327,7 +342,7 @@ const AMClogDashboard: React.FC = () => {
 
   const openAddClientModal = () => {
     setIsEditMode(false);
-    const today = new Date().toISOString().substring(0, 10);
+    const today = toLocalDateStr(new Date());
 
     setClientForm({
       cid: "",
@@ -352,18 +367,22 @@ const AMClogDashboard: React.FC = () => {
     const pct = getPercentage(row) || 18;
     const amc = getAmcCost(row) || (cost * pct) / 100;
 
-    let doiVal = getDoi(row);
-    if (doiVal) doiVal = new Date(doiVal).toISOString().substring(0, 10);
-    let serviceVal = getServiceUpto(row);
-    if (serviceVal) serviceVal = new Date(serviceVal).toISOString().substring(0, 10);
+    const rawFreeService = row.FREESERVICE ?? row.FreeService ?? row.freeService ?? row.FREE_SERVICE;
+    const freeServiceYears =
+      rawFreeService !== undefined && rawFreeService !== null && rawFreeService !== ""
+        ? Number(rawFreeService)
+        : 1;
+
+    const doiVal = toLocalDateStr(getDoi(row)) || toLocalDateStr(new Date());
+    const serviceVal = toLocalDateStr(getServiceUpto(row)) || calcServiceUpto(doiVal, freeServiceYears);
 
     setClientForm({
       cid: getClientId(row),
       cname: getClientName(row),
       module: getModule(row),
-      doi: doiVal || new Date().toISOString().substring(0, 10),
-      freeService: Number(row.FreeService || row.freeService || 1),
-      serviceUpto: serviceVal || "",
+      doi: doiVal,
+      freeService: freeServiceYears,
+      serviceUpto: serviceVal,
       cost: Number(cost).toFixed(2) as any,
       percentage: Number(pct).toFixed(1) as any,
       amcCost: Number(amc).toFixed(2) as any,
@@ -382,14 +401,20 @@ const AMClogDashboard: React.FC = () => {
     }
 
     try {
+      const toIsoLocal = (s: string) => `${toLocalDateStr(s) || toLocalDateStr(new Date())}T00:00:00`;
+      const freeServiceVal =
+        String(clientForm.freeService).trim() !== "" && !isNaN(Number(clientForm.freeService))
+          ? Number(clientForm.freeService)
+          : 0;
+
       const payload = {
         isFrom: isEditMode ? "EditMode" : "InsertMode",
         cid: clientForm.cid,
         cname: clientForm.cname,
         module: clientForm.module,
-        doi: clientForm.doi ? new Date(clientForm.doi) : new Date(),
-        freeService: Number(clientForm.freeService) || 1,
-        serviceUpto: clientForm.serviceUpto ? new Date(clientForm.serviceUpto) : new Date(),
+        doi: toIsoLocal(clientForm.doi),
+        freeService: freeServiceVal,
+        serviceUpto: toIsoLocal(clientForm.serviceUpto),
         cost: Number(clientForm.cost) || 0,
         percentage: Number(clientForm.percentage) || 0,
         amcCost: Number(clientForm.amcCost) || 0,
@@ -403,6 +428,9 @@ const AMClogDashboard: React.FC = () => {
         showNotification(res.data?.message || (isEditMode ? "Record updated successfully" : "Client record inserted successfully"), "success");
         setShowAddEditModal(false);
         fetchAmcClients();
+        if (showSettingsModal) {
+          openSettings();
+        }
       } else {
         showNotification(res.data?.message || "Failed to save client record", "danger");
       }
@@ -413,16 +441,7 @@ const AMClogDashboard: React.FC = () => {
   };
 
   // Handlers for Renewal
-  const toRenewalDateStr = (val?: string | Date | null): string => {
-    if (!val) return "";
-    if (typeof val === "string") {
-      const m = val.trim().match(/^(\d{4}-\d{2}-\d{2})(?:$|T00:00:00)/);
-      if (m) return m[1];
-    }
-    const d = val instanceof Date ? val : new Date(val);
-    if (isNaN(d.getTime())) return "";
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  };
+  const toRenewalDateStr = toLocalDateStr;
 
   const openRenewalModal = (client?: ClientRecord) => {
     const target = client || selectedClient;
@@ -1018,17 +1037,15 @@ const AMClogDashboard: React.FC = () => {
                         <label className="amc-trendy-label">
                           Client Name <span className="req-dot">*</span>
                         </label>
-                        <div className={`amc-trendy-input-wrapper ${isEditMode ? "readonly" : ""}`}>
+                        <div className="amc-trendy-input-wrapper">
                           <input
                             type="text"
                             required
-                            autoFocus={!isEditMode}
-                            readOnly={isEditMode}
-                            tabIndex={isEditMode ? -1 : 0}
+                            autoFocus
                             className="amc-trendy-input"
                             placeholder="Enter client name"
                             value={clientForm.cname}
-                            onChange={(e) => !isEditMode && setClientForm({ ...clientForm, cname: e.target.value })}
+                            onChange={(e) => setClientForm({ ...clientForm, cname: e.target.value })}
                           />
                         </div>
                       </div>
@@ -1037,16 +1054,14 @@ const AMClogDashboard: React.FC = () => {
                         <label className="amc-trendy-label">
                           Type Of Module <span className="req-dot">*</span>
                         </label>
-                        <div className={`amc-trendy-input-wrapper ${isEditMode ? "readonly" : ""}`}>
+                        <div className="amc-trendy-input-wrapper">
                           <input
                             type="text"
                             required
-                            readOnly={isEditMode}
-                            tabIndex={isEditMode ? -1 : 0}
                             className="amc-trendy-input"
                             placeholder="e.g. BEAT / BILLING"
                             value={clientForm.module}
-                            onChange={(e) => !isEditMode && setClientForm({ ...clientForm, module: e.target.value })}
+                            onChange={(e) => setClientForm({ ...clientForm, module: e.target.value })}
                           />
                         </div>
                       </div>
@@ -1131,19 +1146,16 @@ const AMClogDashboard: React.FC = () => {
                         <label className="amc-trendy-label">
                           Base Cost
                         </label>
-                        <div className={`amc-trendy-input-wrapper ${isEditMode ? "readonly" : ""}`}>
+                        <div className="amc-trendy-input-wrapper">
                           <span className="amc-trendy-prefix">₹</span>
                           <input
-                            type={isEditMode ? "text" : "number"}
+                            type="number"
                             min="0"
                             step="0.01"
                             placeholder="0.00"
-                            readOnly={isEditMode}
-                            tabIndex={isEditMode ? -1 : 0}
                             className="amc-trendy-input"
-                            value={isEditMode && !isNaN(Number(clientForm.cost)) ? Number(clientForm.cost).toFixed(2) : clientForm.cost}
+                            value={clientForm.cost}
                             onChange={(e) => {
-                              if (isEditMode) return;
                               const val = e.target.value;
                               const cost = Number(val) || 0;
                               const pct = Number(clientForm.percentage) || 0;
@@ -1151,7 +1163,7 @@ const AMClogDashboard: React.FC = () => {
                               setClientForm({ ...clientForm, cost: val as any, amcCost: amc as any });
                             }}
                             onBlur={() => {
-                              if (!isEditMode && clientForm.cost !== "" && !isNaN(Number(clientForm.cost))) {
+                              if (clientForm.cost !== "" && !isNaN(Number(clientForm.cost))) {
                                 setClientForm((prev) => ({ ...prev, cost: Number(prev.cost).toFixed(2) }));
                               }
                             }}
@@ -1163,18 +1175,15 @@ const AMClogDashboard: React.FC = () => {
                         <label className="amc-trendy-label">
                           % Of AMC
                         </label>
-                        <div className={`amc-trendy-input-wrapper ${isEditMode ? "readonly" : ""}`}>
+                        <div className="amc-trendy-input-wrapper">
                           <input
-                            type={isEditMode ? "text" : "number"}
+                            type="number"
                             min="0"
                             step="0.1"
                             placeholder="e.g. 15"
-                            readOnly={isEditMode}
-                            tabIndex={isEditMode ? -1 : 0}
                             className="amc-trendy-input"
-                            value={isEditMode && !isNaN(Number(clientForm.percentage)) ? Number(clientForm.percentage).toFixed(1) : clientForm.percentage}
+                            value={clientForm.percentage}
                             onChange={(e) => {
-                              if (isEditMode) return;
                               const val = e.target.value;
                               const pct = Number(val) || 0;
                               const cost = Number(clientForm.cost) || 0;
@@ -1182,7 +1191,7 @@ const AMClogDashboard: React.FC = () => {
                               setClientForm({ ...clientForm, percentage: val as any, amcCost: amc as any });
                             }}
                             onBlur={() => {
-                              if (!isEditMode && clientForm.percentage !== "" && !isNaN(Number(clientForm.percentage))) {
+                              if (clientForm.percentage !== "" && !isNaN(Number(clientForm.percentage))) {
                                 setClientForm((prev) => ({ ...prev, percentage: Number(prev.percentage).toFixed(1) }));
                               }
                             }}
@@ -1195,19 +1204,16 @@ const AMClogDashboard: React.FC = () => {
                         <label className="amc-trendy-label">
                           AMC Cost
                         </label>
-                        <div className={`amc-trendy-input-wrapper highlight ${isEditMode ? "readonly" : ""}`}>
+                        <div className="amc-trendy-input-wrapper highlight">
                           <span className="amc-trendy-prefix">₹</span>
                           <input
-                            type={isEditMode ? "text" : "number"}
+                            type="number"
                             min="0"
                             step="0.01"
                             placeholder="0.00"
-                            readOnly={isEditMode}
-                            tabIndex={isEditMode ? -1 : 0}
                             className="amc-trendy-input"
-                            value={isEditMode && !isNaN(Number(clientForm.amcCost)) ? Number(clientForm.amcCost).toFixed(2) : clientForm.amcCost}
+                            value={clientForm.amcCost}
                             onChange={(e) => {
-                              if (isEditMode) return;
                               const val = e.target.value;
                               const amc = Number(val) || 0;
                               const cost = Number(clientForm.cost) || 0;
@@ -1215,7 +1221,7 @@ const AMClogDashboard: React.FC = () => {
                               setClientForm({ ...clientForm, amcCost: val as any, percentage: pct as any });
                             }}
                             onBlur={() => {
-                              if (!isEditMode && clientForm.amcCost !== "" && !isNaN(Number(clientForm.amcCost))) {
+                              if (clientForm.amcCost !== "" && !isNaN(Number(clientForm.amcCost))) {
                                 setClientForm((prev) => ({ ...prev, amcCost: Number(prev.amcCost).toFixed(2) }));
                               }
                             }}
@@ -1295,30 +1301,21 @@ const AMClogDashboard: React.FC = () => {
                     type="button"
                     className="amc-trendy-btn-clear"
                     onClick={() => {
-                      if (isEditMode) {
-                        setClientForm((prev) => ({
-                          ...prev,
-                          mobileNumber: "",
-                          mobileNumber1: "",
-                          email: "",
-                        }));
-                      } else {
-                        const today = new Date().toISOString().substring(0, 10);
-                        setClientForm({
-                          cid: "",
-                          cname: "",
-                          module: "",
-                          doi: today,
-                          freeService: "" as any,
-                          serviceUpto: today,
-                          cost: "" as any,
-                          percentage: "" as any,
-                          amcCost: "" as any,
-                          mobileNumber: "",
-                          mobileNumber1: "",
-                          email: "",
-                        });
-                      }
+                      const today = toLocalDateStr(new Date());
+                      setClientForm((prev) => ({
+                        cid: isEditMode ? prev.cid : "",
+                        cname: "",
+                        module: "",
+                        doi: today,
+                        freeService: "" as any,
+                        serviceUpto: today,
+                        cost: "" as any,
+                        percentage: "" as any,
+                        amcCost: "" as any,
+                        mobileNumber: "",
+                        mobileNumber1: "",
+                        email: "",
+                      }));
                     }}
                   >
                     Clear

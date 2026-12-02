@@ -588,3 +588,79 @@
 .lf-v2-lop-btn-cancel:hover {
   opacity: 0.9;
 }
+
+.lf-v2-yellow-slip-box {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  margin: -16px 0 24px 0;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 50%, #fde68a 100%);
+  border: 1.5px solid #f59e0b;
+  box-shadow:
+    0 6px 18px rgba(217, 119, 6, 0.18),
+    0 2px 4px rgba(180, 83, 9, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  box-sizing: border-box;
+}
+
+.lf-v2-yellow-slip-box::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -75%;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(
+    110deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.5) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: lfYellowSlipSheen 3.2s infinite ease-in-out;
+  pointer-events: none;
+}
+
+@keyframes lfYellowSlipSheen {
+  0% { left: -75%; }
+  45%, 100% { left: 130%; }
+}
+
+.lf-v2-yellow-slip-header {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.lf-v2-yellow-slip-title {
+  color: #92400e;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+}
+
+.lf-v2-yellow-slip-sub {
+  position: relative;
+  z-index: 1;
+  color: #b45309;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.lf-v2-yellow-slip-icon {
+  font-size: 19px;
+  color: #d97706;
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 1px rgba(217, 119, 6, 0.25));
+}
