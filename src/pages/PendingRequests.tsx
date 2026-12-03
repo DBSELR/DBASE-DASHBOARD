@@ -249,15 +249,18 @@ const PendingRequests: React.FC = () => {
       const rawPending = x.PendingAt || x.pendingAt || x.PENDINGAT || x.PendingRA || x.pendingRA || x.CurrentRA || x.currentRA;
       const pendingRA = rawPending && String(rawPending).trim() !== "" ? String(rawPending).trim() : "null";
 
+      const isDirect = Boolean(x.IsDirectApproval || x.isDirectApproval);
+      const actionByRole = safeStr(x.ActionByRole || x.actionByRole).trim();
+
       let statusClass = "pending";
       let displayStatus = status;
       const lStatus = status.toLowerCase();
       if (lStatus.includes("accept") || lStatus.includes("approv")) {
         statusClass = "approved";
-        displayStatus = "Approved";
+        displayStatus = isDirect && actionByRole ? `Approved by ${actionByRole}` : "Approved";
       } else if (lStatus.includes("reject")) {
         statusClass = "rejected";
-        displayStatus = "Rejected";
+        displayStatus = actionByRole ? `Rejected by ${actionByRole}` : "Rejected";
       }
 
       return {
@@ -275,6 +278,8 @@ const PendingRequests: React.FC = () => {
         remarks,
         statusClass,
         pendingRA,
+        actionByRole,
+        isDirectApproval: isDirect,
         raw: x
       };
     }
@@ -342,15 +347,18 @@ const PendingRequests: React.FC = () => {
       const rawPending = x.PendingAt || x.pendingAt || x.PendingRA || x.pendingRA || x.CurrentRA || x.currentRA;
       const pendingRA = rawPending && String(rawPending).trim() !== "" ? String(rawPending).trim() : "null";
 
+      const isDirect = Boolean(x.IsDirectApproval || x.isDirectApproval);
+      const actionByRole = safeStr(x.ActionByRole || x.actionByRole).trim();
+
       let statusClass = "pending";
       let displayStatus = status;
       const lStatus = status.toLowerCase();
       if (lStatus.includes("accept") || lStatus.includes("approv")) {
         statusClass = "approved";
-        displayStatus = "Approved";
+        displayStatus = isDirect && actionByRole ? `Approved by ${actionByRole}` : "Approved";
       } else if (lStatus.includes("reject")) {
         statusClass = "rejected";
-        displayStatus = "Rejected";
+        displayStatus = actionByRole ? `Rejected by ${actionByRole}` : "Rejected";
       }
 
       return {
@@ -368,6 +376,8 @@ const PendingRequests: React.FC = () => {
         remarks: `${college ? "[" + college + "] " : ""}${description}${mode ? ` (Via ${mode}${vehicle ? " #" + vehicle : ""})` : ""}`,
         statusClass,
         pendingRA,
+        actionByRole,
+        isDirectApproval: isDirect,
         raw: x
       };
     }
@@ -392,15 +402,18 @@ const PendingRequests: React.FC = () => {
       const rawPending = isArr ? x[13] : (x.PendingAt || x.pendingAt || x.PendingRA || x.pendingRA || x.CurrentRA || x.currentRA);
       const pendingRA = rawPending && String(rawPending).trim() !== "" ? String(rawPending).trim() : "null";
 
+      const isDirect = Boolean(x.IsDirectApproval || x.isDirectApproval);
+      const actionByRole = safeStr(x.ActionByRole || x.actionByRole).trim();
+
       let statusClass = "pending";
       let displayStatus = status;
       const lStatus = status.toLowerCase();
       if (lStatus.includes("accept") || lStatus.includes("approv")) {
         statusClass = "approved";
-        displayStatus = "Approved";
+        displayStatus = isDirect && actionByRole ? `Approved by ${actionByRole}` : "Approved";
       } else if (lStatus.includes("reject")) {
         statusClass = "rejected";
-        displayStatus = "Rejected";
+        displayStatus = actionByRole ? `Rejected by ${actionByRole}` : "Rejected";
       }
 
       return {
@@ -418,6 +431,8 @@ const PendingRequests: React.FC = () => {
         remarks: `${remarks}${(fromTime || toTime) ? ` (${fromTime} to ${toTime})` : ""}`,
         statusClass,
         pendingRA,
+        actionByRole,
+        isDirectApproval: isDirect,
         raw: x
       };
     }
@@ -469,7 +484,8 @@ const PendingRequests: React.FC = () => {
                   {
                     _id: String(item.id),
                     Status: onDutyStatus,
-                    _empcode: loggedInUser?.designation || loggedInUser?.Designation || "Manager",
+                    _empcode: loggedInUser?.empCode || loggedInUser?.EmpCode || loggedInUser?.designation || loggedInUser?.Designation || "Manager",
+                    _desig: loggedInUser?.designation || loggedInUser?.Designation || "",
                   },
                   { headers: getAuthHeaders() }
                 );
@@ -716,9 +732,9 @@ const PendingRequests: React.FC = () => {
                       />
                       <span>
                         {item.statusClass === "approved"
-                          ? "Approved At: "
+                          ? (item.isDirectApproval ? "Directly Approved By: " : "Approved By: ")
                           : item.statusClass === "rejected"
-                          ? "Rejected At: "
+                          ? "Rejected By: "
                           : "Pending Approval At: "}
                         <strong>{item.pendingRA || "null"}</strong>
                       </span>

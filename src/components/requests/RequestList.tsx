@@ -4,6 +4,15 @@ import moment from "moment";
 import { useHistory } from "react-router-dom";
 import DaTaSettlementModal from "../DaTaSettlementModal";
 import { API_BASE } from "../../config";
+import {
+  formatApprovedBySummary,
+  formatApprovedStatusLabel,
+  getDirectApproverRole,
+  getHierarchyActionInfo,
+  isSlotApproved,
+  isSlotAutoApproved,
+  isSlotRejected,
+} from "../../utils/approvalHelper";
 import "./RequestList.css";
 import { speedometerOutline } from "ionicons/icons";
 
@@ -158,7 +167,6 @@ const formatUploadedOn = (value: any) => {
 // "" for a chain still genuinely in progress, so the caller's "Pending"
 // default still wins - this only ever speaks when the answer is unambiguous.
 const statusFromChain = (x: any): string => {
-  const norm = (s: any) => String(s ?? "").trim().toLowerCase();
   const slots = [
     { ra: pick(x, "rA1", "ra1", "RA1"), st: pick(x, "rA1_Status", "ra1_Status", "RA1_Status", "ra1Status", "rA1Status") },
     { ra: pick(x, "rA2", "ra2", "RA2"), st: pick(x, "rA2_Status", "ra2_Status", "RA2_Status", "ra2Status", "rA2Status") },
@@ -166,11 +174,11 @@ const statusFromChain = (x: any): string => {
     { ra: pick(x, "rA4", "ra4", "RA4"), st: pick(x, "rA4_Status", "ra4_Status", "RA4_Status", "ra4Status", "rA4Status") },
   ].filter((s) => {
     const v = String(s.ra ?? "").trim();
-    return v !== "" && v !== "-";
+    return v !== "" && v !== "-" && v.toLowerCase() !== "select";
   });
   if (slots.length === 0) return "";
-  if (slots.some((s) => norm(s.st) === "rejected")) return "Rejected";
-  if (slots.every((s) => norm(s.st) === "approved")) return "Approved";
+  if (slots.some((s) => isSlotRejected(s.st))) return "Rejected";
+  if (slots.every((s) => isSlotApproved(s.st))) return formatApprovedStatusLabel(x);
   return "";
 };
 
@@ -519,6 +527,11 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
         RA3_Status: pick(x, "rA3_Status", "ra3_Status", "RA3_Status", "ra3Status", "rA3Status"),
         RA4_Status: pick(x, "rA4_Status", "ra4_Status", "RA4_Status", "ra4Status", "rA4Status"),
 
+        ActionByEmpCode: pick(x, "actionByEmpCode", "ActionByEmpCode"),
+        ActionByRole: pick(x, "actionByRole", "ActionByRole"),
+        ActionByLevel: pick(x, "actionByLevel", "ActionByLevel"),
+        IsDirectApproval: Boolean(pick(x, "isDirectApproval", "IsDirectApproval")),
+
         dayTrips: x.dayTrips || [],
       };
     }
@@ -551,6 +564,10 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
         RA3_Status: x[21],
         RA4_Status: x[22],
         L_status: x[23] || "Pending",
+        ActionByEmpCode: x.length > 29 ? x[29] : undefined,
+        ActionByRole: x.length > 30 ? x[30] : undefined,
+        ActionByLevel: x.length > 31 ? x[31] : undefined,
+        IsDirectApproval: x.length > 32 ? Boolean(x[32]) : false,
       };
     }
 
@@ -588,6 +605,10 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
         ReceivedBy: x.ReceivedBy,
         ReceivedOn: x.ReceivedOn,
         RequestType: x.RequestType,
+        ActionByEmpCode: pick(x, "ActionByEmpCode", "actionByEmpCode"),
+        ActionByRole: pick(x, "ActionByRole", "actionByRole"),
+        ActionByLevel: pick(x, "ActionByLevel", "actionByLevel"),
+        IsDirectApproval: Boolean(pick(x, "IsDirectApproval", "isDirectApproval")),
       };
     }
 
@@ -821,6 +842,11 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
       RA2_Comment: pick(itemObj, "RA2_Comment", "ra2_Comment", "rA2_Comment", "ra2Comment", "rA2Comment"),
       RA3_Comment: pick(itemObj, "RA3_Comment", "ra3_Comment", "rA3_Comment", "ra3Comment", "rA3Comment"),
       RA4_Comment: pick(itemObj, "RA4_Comment", "ra4_Comment", "rA4_Comment", "ra4Comment", "rA4Comment"),
+
+      ActionByEmpCode: pick(itemObj, "ActionByEmpCode", "actionByEmpCode"),
+      ActionByRole: pick(itemObj, "ActionByRole", "actionByRole"),
+      ActionByLevel: pick(itemObj, "ActionByLevel", "actionByLevel"),
+      IsDirectApproval: Boolean(pick(itemObj, "IsDirectApproval", "isDirectApproval")),
     };
   };
 
@@ -1177,8 +1203,8 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
         const myDecision = getOnDutyMyDecision(item);
 
         if (selected === "pending") return isOnDutyMyTurn(item);
-        if (selected === "accepted") return myDecision === "approved" || myDecision === "accepted";
-        if (selected === "rejected") return myDecision === "rejected";
+        if (selected === "accepted") return isSlotApproved(myDecision) || approved;
+        if (selected === "rejected") return myDecision === "rejected" || rejected;
         return true;
       }
     }
@@ -1214,11 +1240,13 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
   //  const finalData = filtered.filter(Boolean).filter(filterByStatus);
   const updateOnDuty = async (item: any, status: string) => {
     try {
+      const u = getUser();
       const payload = {
         _id: String(item.lid),
         Status: status === "Accepted" ? "APPROVE" : "REJECT",
-        // @ActionBy is compared to CurrentRA (designation) in the stored procedure
-        _empcode: getUser()?.designation || getUser()?.Designation || "",
+        // Pass actual logged-in user identity so SP resolves their true RA level (RA1-RA4)
+        _empcode: u?.empCode || u?.EmpCode || u?.designation || u?.Designation || "",
+        _desig: u?.designation || u?.Designation || "",
       };
 
       const res = await axios.post(
@@ -1279,16 +1307,19 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
     try {
       // Point Leave/Permission updates to Permission controller (since Leave controller calls non-existent SP)
       const controller = "Permission";
-      await axios.post(
+      const res = await axios.post(
         `${baseUrl}${controller}/update_Leave_Permission`,
         {
           RequestId: String(id),
           Status: status,
-          EmpCode: getUser()?.empCode,
+          EmpCode: getUser()?.empCode || getUser()?.EmpCode,
         },
         { headers: getAuthHeaders() }
       );
 
+      if (res?.data?.message) {
+        showToast(res.data.message, "success");
+      }
       loadData(true);
     } catch (e) {
       console.error(e);
@@ -1517,35 +1548,22 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
       return null;
     }
 
-    const list: string[] = [];
-
-    const isApproved = (statusStr: any) => {
-      const s = String(statusStr || "").toLowerCase();
-      return s === "accepted" || s === "approved";
-    };
-
-    if (isApproved(item?.RA1_Status) && item?.RA1)
-      list.push(item.RA1);
-
-    if (isApproved(item?.RA2_Status) && item?.RA2)
-      list.push(item.RA2);
-
-    if (isApproved(item?.RA3_Status) && item?.RA3)
-      list.push(item.RA3);
-
-    if (isApproved(item?.RA4_Status) && item?.RA4)
-      list.push(item.RA4);
-
-    return list.length > 0 ? list.join(" → ") : "Not Approved Yet";
+    return formatApprovedBySummary(item);
   };
 
   function getPermissionApprovedBy(item: any) {
-    const ra1Status = normalizeText(item?.RA1_Status);
-    const ra2Status = normalizeText(item?.RA2_Status);
+    const directRole = getDirectApproverRole(item);
+    if (directRole) {
+      return `${directRole} (Direct Approval)`;
+    }
 
-    const ra1Approved = ra1Status === "accepted" || ra1Status === "approved";
-    const ra2Approved = ra2Status === "accepted" || ra2Status === "approved";
+    const ra1Approved = isSlotApproved(item?.RA1_Status) && !isSlotAutoApproved(item?.RA1_Status);
+    const ra2Approved = isSlotApproved(item?.RA2_Status) && !isSlotAutoApproved(item?.RA2_Status);
+    const ra3Approved = isSlotApproved(item?.RA3_Status) && !isSlotAutoApproved(item?.RA3_Status);
+    const ra4Approved = isSlotApproved(item?.RA4_Status) && !isSlotAutoApproved(item?.RA4_Status);
 
+    if (ra4Approved) return item?.RA4 || "RA4";
+    if (ra3Approved) return item?.RA3 || "RA3";
     if (ra1Approved && ra2Approved) {
       const r1 = item?.RA1 || "RA1";
       const r2 = item?.RA2 || "RA2";
@@ -1566,7 +1584,7 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
     }
 
     if (raw.toLowerCase().includes("accepted") || raw.toLowerCase().includes("approved")) {
-      return item?.RA2 || item?.RA1 || "Approved";
+      return item?.ActionByRole || item?.RA2 || item?.RA1 || "Approved";
     }
 
     return "-";
@@ -1586,99 +1604,21 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
   const canAct = (item: any) => {
     if (!item) return false;
 
-    const status = normalizeText(item.L_status);
+    const u = getUser();
+    const userDesig = u?.designation || u?.Designation || u?.role || "";
+    const userEmpCode = u?.empCode || u?.EmpCode || "";
+    const isPerm = normalizeText(item.ltype) === "permission";
 
-    if (
-      status.includes("approved") ||
-      status.includes("accepted") ||
-      status.includes("rejected")
-    ) {
-      return false;
-    }
-
-    // ✅ OnDuty: any team-view manager/TL can approve pending items
-    if (type === "onduty") {
-      return status.includes("pending") || status === "";
-    }
-
-    const user = normalizeText(getUser()?.designation || getUser()?.Designation || getUser()?.role);
-
-    if (normalizeText(item.ltype) === "permission") {
-      const ra1 = normalizeText(item.RA1);
-      const ra2 = normalizeText(item.RA2);
-
-      const ra1Status = normalizeText(item.RA1_Status);
-      const ra2Status = normalizeText(item.RA2_Status);
-
-      const ra1Responded =
-        ra1Status === "accepted" ||
-        ra1Status === "approved" ||
-        ra1Status === "rejected";
-
-      const ra2Responded =
-        ra2Status === "accepted" ||
-        ra2Status === "approved" ||
-        ra2Status === "rejected";
-
-      /*
-         If either RA has already responded,
-         nobody else can act.
-      */
-      if (ra1Responded || ra2Responded) {
-        return false;
-      }
-
-      /*
-         Both RA1 and RA2 can act while
-         the permission is still pending.
-      */
-      if (ra1 && user === ra1) return true;
-      if (ra2 && user === ra2) return true;
-      if (user && ra1 && (user.includes(ra1) || ra1.includes(user))) return true;
-      if (user && ra2 && (user.includes(ra2) || ra2.includes(user))) return true;
-
-      // Fallback if RA1/RA2 not explicitly set
-      if (!ra1 && !ra2) {
-        return normalizeText(item.CurrentRA) === user;
-      }
-
-      return false;
-    }
-
-    // if (normalizeText(item.ltype) === "permission") {
-    //   const ra1Status = normalizeText(item.RA1_Status);
-    //   const ra1Approved = ra1Status === "accepted" || ra1Status === "approved";
-
-    //   if (user === normalizeText(item.RA1) && !ra1Approved) {
-    //     return true;
-    //   }
-    //   if (user === normalizeText(item.RA2) && ra1Approved) {
-    //     return true;
-    //   }
-
-    //   // Fallback for old requests missing RA1
-    //   if (!item.RA1 || normalizeText(item.RA1) === "") {
-    //     return normalizeText(item.CurrentRA) === user;
-    //   }
-
-    //   return false;
-    // }
-
-    // Existing flow for leave/permission
-    const current = normalizeText(item?.CurrentRA);
-    return current === user;
+    const info = getHierarchyActionInfo(item, userDesig, userEmpCode, {
+      allowSubstring: type === "onduty" || isPerm,
+      isPermission: isPerm,
+    });
+    return info.canAct;
   };
 
-  // OnDuty team-view: has the logged-in user's own designation already
-  // recorded a decision (Approved/Rejected) at any RA1..RA4 level for this
-  // request? Needed because canAct()/the overall L_status only reflect the
-  // FINAL outcome once every level has acted - a Business Manager who already
-  // approved at RA1 would otherwise still see Approve/Reject buttons while the
-  // request sits pending at RA2/RA3/RA4, including cases where "Business
-  // Manager" happens to be listed at more than one RA slot for the same
-  // request. Matching is by designation text, same as the rest of this file.
   function getOnDutyMyDecision(item: any): string {
-    const userDesig = normalizeText(getUser()?.designation);
+    const u = getUser();
+    const userDesig = normalizeText(u?.designation || u?.Designation);
     if (!userDesig) return "";
 
     const raSlots = [item?.RA1, item?.RA2, item?.RA3, item?.RA4];
@@ -1694,17 +1634,16 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
       if (!raNorm || raNorm === "-") continue;
       if (raNorm !== userDesig) continue;
 
-      const s = normalizeText(raStatuses[i]);
-      if (s === "approved" || s === "accepted" || s === "rejected") return s;
+      const s = safeText(raStatuses[i]).toLowerCase().trim();
+      if (isSlotApproved(s) || s === "rejected") return s;
     }
 
     return "";
   }
 
-  // Builds the "Approved By: Business Manager → HR" trail for an On Duty
-  // team-view card - one entry per populated RA1..RA4 slot, colored by that
-  // slot's own status (approved = green, rejected = red, still pending =
-  // blue), independent of the other status flags used elsewhere.
+  // Builds the approval trail for an On Duty card - one entry per populated
+  // RA1..RA4 slot, colored by that slot's own status (approved / auto-approved
+  // = green, rejected = red, pending = blue).
   function getOnDutyChain(item: any) {
     const slots = [
       { role: item?.RA1, status: item?.RA1_Status },
@@ -1713,28 +1652,39 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
       { role: item?.RA4, status: item?.RA4_Status },
     ];
 
+    const directRole = getDirectApproverRole(item);
+
     return slots
       .filter((s) => {
         const roleNorm = normalizeText(s.role);
-        return roleNorm && roleNorm !== "-";
+        return roleNorm && roleNorm !== "-" && roleNorm !== "select";
       })
       .map((s) => {
-        const st = normalizeText(s.status);
-        const color =
-          st === "approved" || st === "accepted"
-            ? "approved"
-            : st === "rejected"
-              ? "rejected"
-              : "pending";
-        return { role: String(s.role).trim(), color };
+        const auto = isSlotAutoApproved(s.status);
+        const color = isSlotApproved(s.status)
+          ? "approved"
+          : isSlotRejected(s.status)
+            ? "rejected"
+            : "pending";
+        return {
+          role: String(s.role).trim(),
+          color,
+          autoApproved: auto,
+          title: auto && directRole ? `Auto-approved by ${directRole}` : undefined,
+        };
       });
   }
 
-  // Is it currently this viewer's own turn to act on this On Duty request -
-  // i.e. the "PENDING AT" role matches their own designation. Shared between
-  // the card's button gating and the status filter's "Pending" tab.
+  // Under Reporting Matrix hierarchy, any RA at or above CurrentLevel can act
+  // while the On Duty request is pending.
   function isOnDutyMyTurn(item: any) {
-    return !!item?.CurrentRA && normalizeText(item.CurrentRA) === normalizeText(getUser()?.designation);
+    const u = getUser();
+    return getHierarchyActionInfo(
+      item,
+      u?.designation || u?.Designation || "",
+      u?.empCode || u?.EmpCode || "",
+      { allowSubstring: true }
+    ).canAct;
   }
 
   // Is the viewer ANY of this duty's RAs, not just whoever's turn it is
@@ -2425,8 +2375,7 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
               // pill underneath - separate from the overall tag above.
               const isApproved =
                 localAction === 'approved' ||
-                myDecision === 'approved' ||
-                myDecision === 'accepted' ||
+                isSlotApproved(myDecision) ||
                 (!localAction && !myDecision && overallApproved);
 
               const isRejected =
@@ -2485,7 +2434,14 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
                           <span className="dm-chain-label">Approval Status:</span>{" "}
                           {approvalChain.map((step, idx) => (
                             <React.Fragment key={idx}>
-                              <span className={`dm-chain-role ${step.color}`}>{step.role}</span>
+                              <span
+                                className={`dm-chain-role ${step.color}`}
+                                title={step.title}
+                                style={step.autoApproved ? { opacity: 0.78, fontStyle: "italic" } : undefined}
+                              >
+                                {step.role}
+                                {step.autoApproved ? " (Auto)" : ""}
+                              </span>
                               {idx < approvalChain.length - 1 && (
                                 <span className="dm-chain-arrow"> → </span>
                               )}
@@ -2498,7 +2454,7 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
                         className={`dm-status-dot ${overallApproved ? "approved" : overallRejected ? "rejected" : "pending"
                           }`}
                       >
-                        {overallApproved ? "Approved" : overallRejected ? "Rejected" : "Pending"}
+                        {overallApproved ? formatApprovedStatusLabel(item) : overallRejected ? "Rejected" : "Pending"}
                       </span>
                     </div>
                   </div>
@@ -2714,7 +2670,7 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
                         if (cat === "approved" || cat === "accepted") {
                           return (
                             <div className="lr-status-indicator lr-status-approved">
-                              Approved
+                              {formatApprovedStatusLabel(item)}
                             </div>
                           );
                         }
@@ -2913,7 +2869,6 @@ const RequestList: React.FC<Props> = ({ type, view, status }) => {
                   )} */}
 
                   {!item?.L_status?.toLowerCase().includes('rejected') &&
-                    type !== 'equipment' &&
                     type !== 'onduty' && (
                       <div className="lr-approved-stepper-box">
                         <span className="lr-stepper-check-badge">✓</span>
@@ -3128,7 +3083,7 @@ console.log(item.RA1, getUser()?.designation, item.CurrentLevel),
                   {/* NETWORK ADMIN ASSIGN */}
 
                   {type === "equipment" &&
-                    item.L_status === "Approved" &&
+                    getStatusCategory(item.L_status) === "approved" &&
                     item.AssignStatus !== "Assigned" &&
                     getUser()?.designation === item.RA1 && (
 

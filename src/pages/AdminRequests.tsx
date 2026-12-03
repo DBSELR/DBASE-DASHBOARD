@@ -248,9 +248,11 @@ const AdminRequests: React.FC = () => {
   };
 
   const updateLeaveStatus = async (entry: any, status: "accepted" | "rejected") => {
+    const user = getUser();
     const payload = {
       RequestId: entry.lid?.toString(),
       Status: status.charAt(0).toUpperCase() + status.slice(1),
+      EmpCode: user?.empCode || user?.EmpCode || "",
     };
 
     // Point Leave/Permission updates to Permission controller (since Leave controller calls non-existent SP)
@@ -263,7 +265,7 @@ const AdminRequests: React.FC = () => {
         headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
       });
       console.log("[AdminRequests] Update response:", res.status, res.data);
-      setToastMessage(`Request ${status} successfully`);
+      setToastMessage(res?.data?.message || `Request ${status} successfully`);
       setToastType("success");
       fetchLeaveData(selectedEmpCode, selectedMonth, selectedTab);
     } catch (error) {
@@ -451,19 +453,26 @@ const AdminRequests: React.FC = () => {
           </div>
 
           <div className="reports-display">
-            {leaveData
-              .filter(entry =>
-                statusFilter === "All" ||
-                renderSafe(entry.L_status).toLowerCase() === statusFilter.toLowerCase()
-              )
-              .length > 0 ? (
-              leaveData
-                .filter(entry =>
-                  statusFilter === "All" ||
-                  renderSafe(entry.L_status).toLowerCase() === statusFilter.toLowerCase()
-                )
-                .map((entry: any, index: number) => {
-                  const status = renderSafe(entry.L_status).toLowerCase();
+            {(() => {
+              const matchesStatusFilter = (rawStatus: string) => {
+                if (statusFilter === "All") return true;
+                const s = rawStatus.toLowerCase();
+                const f = statusFilter.toLowerCase();
+                if (f === "accepted" || f === "approved") return s.includes("accept") || s.includes("approv");
+                if (f === "rejected") return s.includes("reject");
+                if (f === "pending") return s.includes("pending");
+                return s === f;
+              };
+              const visibleRows = leaveData.filter((entry) => matchesStatusFilter(renderSafe(entry.L_status)));
+              return visibleRows.length > 0 ? (
+                visibleRows.map((entry: any, index: number) => {
+                  const rawStatus = renderSafe(entry.L_status);
+                  const rawLower = rawStatus.toLowerCase();
+                  const status = rawLower.includes("accept") || rawLower.includes("approv")
+                    ? "accepted"
+                    : rawLower.includes("reject")
+                    ? "rejected"
+                    : "pending";
                   return (
                     <div key={entry.lid || index} className="modern-report-card">
                       <div
@@ -482,7 +491,7 @@ const AdminRequests: React.FC = () => {
                         </div>
                         <div className={`status-pill status-${status}`}>
                           <IonIcon icon={status === "accepted" ? checkmarkCircle : status === "rejected" ? closeCircle : timeOutline} />
-                          <span>{renderSafe(entry.L_status)}</span>
+                          <span>{rawStatus}</span>
                         </div>
                       </div>
 
@@ -518,33 +527,30 @@ const AdminRequests: React.FC = () => {
                         </div>
                       </div>
 
-                      {(status === "pending" || status === "accepted" || status === "rejected") && (
+                      {status === "pending" && (
                         <div className="card-actions-premium">
-                          {(status === "pending" || status === "accepted") && (
-                            <button className="premium-btn btn-reject" onClick={() => updateLeaveStatus(entry, "rejected")}>
-                              <IonIcon icon={closeCircle} />
-                              REJECT
-                            </button>
-                          )}
-                          {(status === "pending" || status === "rejected") && (
-                            <button className="premium-btn btn-approve" onClick={() => updateLeaveStatus(entry, "accepted")}>
-                              <IonIcon icon={checkmarkCircle} />
-                              APPROVE
-                            </button>
-                          )}
+                          <button className="premium-btn btn-reject" onClick={() => updateLeaveStatus(entry, "rejected")}>
+                            <IonIcon icon={closeCircle} />
+                            REJECT
+                          </button>
+                          <button className="premium-btn btn-approve" onClick={() => updateLeaveStatus(entry, "accepted")}>
+                            <IonIcon icon={checkmarkCircle} />
+                            APPROVE
+                          </button>
                         </div>
                       )}
                     </div>
                   );
                 })
-            ) : (
-              <div className="empty-state-modern">
-                <div className="empty-icon">
-                  <IonIcon icon={layersOutline} />
+              ) : (
+                <div className="empty-state-modern">
+                  <div className="empty-icon">
+                    <IonIcon icon={layersOutline} />
+                  </div>
+                  <p>No requests found for this period.</p>
                 </div>
-                <p>No requests found for this period.</p>
-              </div>
-            )}
+              );
+            })()}
           </div>
 
           <IonToast

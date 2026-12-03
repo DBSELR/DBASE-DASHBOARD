@@ -42,6 +42,14 @@ import { Capacitor } from "@capacitor/core";
 import { Camera as CapCamera, CameraResultType, CameraSource } from "@capacitor/camera";
 import "./OnDuties.css";
 import "../components/requests/RequestList.css";
+import {
+  formatApprovedStatusLabel,
+  getDirectApproverRole,
+  getHierarchyActionInfo,
+  isSlotApproved,
+  isSlotAutoApproved,
+  isSlotRejected,
+} from "../utils/approvalHelper";
 import { createPortal } from "react-dom";
 import {
   ChevronDown,
@@ -284,6 +292,10 @@ type DutyRow = {
   RA2_Status?: string;
   RA3_Status?: string;
   RA4_Status?: string;
+  ActionByEmpCode?: string;
+  ActionByRole?: string;
+  ActionByLevel?: number | string;
+  IsDirectApproval?: boolean;
 
   // true = the logged-in user's own submitted duty; false = a team member's
   // duty loaded in because the user can approve it. Used to split the list
@@ -2102,28 +2114,19 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
   // be logged against it - a freshly-submitted, fully-pending request
   // shouldn't accumulate trip data that might never be sanctioned.
   const hasAnyApproval = (row: DutyRow) => {
-    const approved = (s?: string) =>
-      String(s || "").trim().toLowerCase() === "approved";
     if (
-      approved(row.RA1_Status) ||
-      approved(row.RA2_Status) ||
-      approved(row.RA3_Status) ||
-      approved(row.RA4_Status)
+      isSlotApproved(row.RA1_Status) ||
+      isSlotApproved(row.RA2_Status) ||
+      isSlotApproved(row.RA3_Status) ||
+      isSlotApproved(row.RA4_Status)
     )
       return true;
-    return String(row.Status || "").toLowerCase().includes("approved");
+    const st = String(row.Status || "").toLowerCase();
+    return st.includes("approved") || st.includes("accepted");
   };
 
-  // Stricter gate for visit entries (+ Add Party): the request must have
-  // cleared EVERY real approval slot ("-" / empty slots don't count as
-  // pending), or carry an overall "Approved" status. One-stage approval is
-  // enough to open a duty day and log the journey-start reading, but the
-  // actual client visits shouldn't be recorded until the request is fully
-  // sanctioned.
   const isFullyApproved = (row?: DutyRow | null) => {
     if (!row) return false;
-    const approved = (s?: string) =>
-      String(s || "").trim().toLowerCase() === "approved";
     const realSlots = [
       [row.RA1, row.RA1_Status],
       [row.RA2, row.RA2_Status],
@@ -2131,24 +2134,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       [row.RA4, row.RA4_Status],
     ].filter(([ra]) => {
       const v = String(ra || "").trim();
-      return v !== "" && v !== "-";
+      return v !== "" && v !== "-" && v.toLowerCase() !== "select";
     });
-    if (realSlots.length > 0 && realSlots.every(([, st]) => approved(st as string)))
+    if (realSlots.length > 0 && realSlots.every(([, st]) => isSlotApproved(st)))
       return true;
-    return String(row.Status || "").trim().toLowerCase() === "approved";
+    const st = String(row.Status || "").trim().toLowerCase();
+    return st.includes("approved") || st.includes("accepted");
   };
 
-  // Why "+ Add Party" is unavailable right now, in words, or "" when it is
-  // available. Same two gates the click handler enforces, in the same order,
-  // so this can never disagree with what actually happens.
-  //
-  // The gates were already correct; what was missing is that a disabled
-  // button never gets clicked, so the explanation the click handler carried
-  // was the one thing nobody could ever reach. Someone looking at a request
-  // whose approval line is entirely green, with a greyed-out button and no
-  // reason given, has no way to tell a rule from a bug - and reasonably
-  // reports it as a bug. Naming the slot still outstanding turns that into
-  // something they can act on, usually by going and asking that person.
   const addPartyBlockReason = (row?: DutyRow | null, tripDate?: string): string => {
     if (!row) return 'Open a duty day first.';
     if (String(tripDate || '').slice(0, 10) > nowIST().format('YYYY-MM-DD'))
@@ -2156,8 +2149,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     if (isFullyApproved(row)) return '';
 
     const norm = (s: any) => String(s ?? '').trim().toLowerCase();
-    // Slots named "" or "-" are placeholders, not people, and are not
-    // waited on - exactly how isFullyApproved treats them.
     const outstanding = [
       [row.RA1, row.RA1_Status],
       [row.RA2, row.RA2_Status],
@@ -2166,9 +2157,9 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     ]
       .filter(([ra]) => {
         const v = String(ra || '').trim();
-        return v !== '' && v !== '-';
+        return v !== '' && v !== '-' && v.toLowerCase() !== 'select';
       })
-      .filter(([, st]) => norm(st) !== 'approved')
+      .filter(([, st]) => !isSlotApproved(st))
       .map(([ra, st]) =>
         String(ra).trim() + (norm(st) === 'rejected' ? ' (rejected)' : '')
       );
@@ -3773,7 +3764,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
   // is exactly how isFullyApproved already treats them. Returns "" for a chain
   // that is genuinely still in progress, so the caller's "Pending" still wins.
   const statusFromChain = (d: any): string => {
-    const norm = (s: any) => String(s ?? "").trim().toLowerCase();
     const slots = [
       { ra: pick(d, "rA1", "ra1", "RA1"), st: pick(d, "rA1_Status", "ra1_Status", "RA1_Status", "ra1Status", "rA1Status") },
       { ra: pick(d, "rA2", "ra2", "RA2"), st: pick(d, "rA2_Status", "ra2_Status", "RA2_Status", "ra2Status", "rA2Status") },
@@ -3781,11 +3771,11 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       { ra: pick(d, "rA4", "ra4", "RA4"), st: pick(d, "rA4_Status", "ra4_Status", "RA4_Status", "ra4Status", "rA4Status") },
     ].filter((s) => {
       const v = String(s.ra ?? "").trim();
-      return v !== "" && v !== "-";
+      return v !== "" && v !== "-" && v.toLowerCase() !== "select";
     });
     if (slots.length === 0) return "";
-    if (slots.some((s) => norm(s.st) === "rejected")) return "Rejected";
-    if (slots.every((s) => norm(s.st) === "approved")) return "Approved";
+    if (slots.some((s) => isSlotRejected(s.st))) return "Rejected";
+    if (slots.every((s) => isSlotApproved(s.st))) return formatApprovedStatusLabel(d);
     return "";
   };
 
@@ -3856,6 +3846,10 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       RA2_Status: pick(d, "rA2_Status", "ra2_Status", "RA2_Status", "ra2Status", "rA2Status"),
       RA3_Status: pick(d, "rA3_Status", "ra3_Status", "RA3_Status", "ra3Status", "rA3Status"),
       RA4_Status: pick(d, "rA4_Status", "ra4_Status", "RA4_Status", "ra4Status", "rA4Status"),
+      ActionByEmpCode: pick(d, "actionByEmpCode", "ActionByEmpCode"),
+      ActionByRole: pick(d, "actionByRole", "ActionByRole"),
+      ActionByLevel: pick(d, "actionByLevel", "ActionByLevel"),
+      IsDirectApproval: Boolean(pick(d, "isDirectApproval", "IsDirectApproval")),
     }));
 
   // Duty numbers are digits held as text, so they have to be compared as
@@ -5342,16 +5336,16 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     for (let i = 0; i < raSlots.length; i++) {
       if (!roleMatchesUser(raSlots[i])) continue;
 
-      const s = normalizeRole(statuses[i]);
-      if (s === "approved" || s === "rejected") return s;
+      if (isSlotApproved(statuses[i])) return "approved";
+      if (isSlotRejected(statuses[i])) return "rejected";
     }
 
     return "";
   };
 
-  // Builds the "Approved By: Business Manager → HR" trail - one entry per
-  // populated RA1..RA4 slot, colored by that slot's own status (approved =
-  // green, rejected = red, still pending = blue).
+  // Builds the approval trail - one entry per populated RA1..RA4 slot, colored
+  // by that slot's own status (approved / auto-approved = green, rejected = red,
+  // still pending = blue).
   const getDutyChain = (row: DutyRow) => {
     const slots = [
       { role: row.RA1, status: row.RA1_Status },
@@ -5359,21 +5353,26 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       { role: row.RA3, status: row.RA3_Status },
       { role: row.RA4, status: row.RA4_Status },
     ];
+    const directRole = getDirectApproverRole(row);
 
     return slots
       .filter((s) => {
         const roleNorm = normalizeRole(s.role);
-        return roleNorm && roleNorm !== "-";
+        return roleNorm && roleNorm !== "-" && roleNorm !== "select";
       })
       .map((s) => {
-        const st = normalizeRole(s.status);
-        const color =
-          st === "approved" || st === "accepted"
-            ? "approved"
-            : st === "rejected"
-              ? "rejected"
-              : "pending";
-        return { role: String(s.role).trim(), color };
+        const auto = isSlotAutoApproved(s.status);
+        const color = isSlotApproved(s.status)
+          ? "approved"
+          : isSlotRejected(s.status)
+            ? "rejected"
+            : "pending";
+        return {
+          role: String(s.role).trim(),
+          color,
+          autoApproved: auto,
+          title: auto && directRole ? `Auto-approved by ${directRole}` : undefined,
+        };
       });
   };
 
@@ -5436,42 +5435,27 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       (e: any) => String(e.code || "").trim() === String(empCode || "").trim()
     );
 
-  // Whether it's currently the logged-in user's turn: CurrentLevel names a
-  // slot number, and that specific slot's RA value must match the user -
-  // matching some OTHER slot doesn't make it their turn.
+  // Under the Reporting Matrix hierarchy (RA1 -> RA4), any configured RA at or
+  // above CurrentLevel can approve/reject while the duty is pending.
   const isMyTurn = (row: DutyRow): boolean => {
-    const currentLevel = row.CurrentLevel ? parseInt(String(row.CurrentLevel), 10) : null;
-    if (!currentLevel || currentLevel < 1 || currentLevel > 4) return false;
-
-    const raSlots = [row.RA1, row.RA2, row.RA3, row.RA4];
-    return roleMatchesUser(raSlots[currentLevel - 1]);
+    return getHierarchyActionInfo(row, userDesig, empCode, { allowSubstring: true }).canAct;
   };
 
   const isFinalStatus = (row: DutyRow) => {
     const s = (row.Status || "").toLowerCase();
-    return s === "approved" || s === "rejected";
+    return s.includes("approved") || s.includes("accepted") || s.includes("rejected");
   };
 
-  // Per-card approve/reject for the team-duties list. Reject only needs the
-  // id, but approve's stored proc expects the full duty payload, so we fetch
-  // it fresh from edit_onduties rather than relying on the top form's state
-  // (which may hold an unrelated record the user is mid-editing).
-  // approve_onduty is the RA-chain-aware endpoint: it advances CurrentLevel/
-  // RA{n}_Status server-side based on _empcode's position in RA1..RA4,
-  // rather than force-completing the whole request like SaveDuties_Approve
-  // does. The controller only ever returns Ok(...) on success and throws
-  // (caught below) on failure, so reaching past the await means it worked.
   const approveDutyRow = async (row: DutyRow) => {
     try {
-      const currentLevel = row.CurrentLevel ? parseInt(String(row.CurrentLevel), 10) : 1;
-      const raSlots = [row.RA1, row.RA2, row.RA3, row.RA4];
-      const slotRA = currentLevel >= 1 && currentLevel <= 4 ? raSlots[currentLevel - 1] : "";
-      const actionBy = (row.CurrentRA || slotRA || userDesig || empCode || "").trim();
+      // Send actual logged-in actor (empCode/userDesig), NOT row.CurrentRA,
+      // so the SP knows which RA level actually acted and auto-approves lower levels.
+      const actor = (empCode || userDesig || "").trim();
 
       const res = await api.post("OnDuty/approve_onduty", {
         _id: String(row.id),
         Status: "APPROVE",
-        _empcode: actionBy || empCode,
+        _empcode: actor,
         _desig: userDesig,
       });
 
@@ -5493,15 +5477,12 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
 
   const rejectDutyRow = async (row: DutyRow) => {
     try {
-      const currentLevel = row.CurrentLevel ? parseInt(String(row.CurrentLevel), 10) : 1;
-      const raSlots = [row.RA1, row.RA2, row.RA3, row.RA4];
-      const slotRA = currentLevel >= 1 && currentLevel <= 4 ? raSlots[currentLevel - 1] : "";
-      const actionBy = (row.CurrentRA || slotRA || userDesig || empCode || "").trim();
+      const actor = (empCode || userDesig || "").trim();
 
       const res = await api.post("OnDuty/approve_onduty", {
         _id: String(row.id),
         Status: "REJECT",
-        _empcode: actionBy || empCode,
+        _empcode: actor,
         _desig: userDesig,
       });
 
@@ -6881,8 +6862,9 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
               // On Duty Logs is based on the request's overall/final
               // outcome (all RA levels done), unlike the Requests page's
               // Team Requests tab which is viewer-centric.
-              const approved = isFinalStatus(row) && row.Status?.toLowerCase() === "approved";
-              const rejected = isFinalStatus(row) && row.Status?.toLowerCase() === "rejected";
+              const stLower = (row.Status || "").toLowerCase();
+              const approved = isFinalStatus(row) && (stLower.includes("approved") || stLower.includes("accepted"));
+              const rejected = isFinalStatus(row) && stLower.includes("rejected");
 
               if (selected === "pending") return !approved && !rejected;
               if (selected === "accepted") return approved;
@@ -6890,8 +6872,9 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
               return true;
             })
             .map((row, idx) => {
-              const rowApproved = isFinalStatus(row) && row.Status?.toLowerCase() === "approved";
-              const rowRejected = isFinalStatus(row) && row.Status?.toLowerCase() === "rejected";
+              const stLower = (row.Status || "").toLowerCase();
+              const rowApproved = isFinalStatus(row) && (stLower.includes("approved") || stLower.includes("accepted"));
+              const rowRejected = isFinalStatus(row) && stLower.includes("rejected");
               const rowChain = getDutyChain(row);
 
               return (
@@ -6948,7 +6931,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                           <span className="dm-chain-label">Approval Status:</span>{" "}
                           {rowChain.map((step, idx) => (
                             <React.Fragment key={idx}>
-                              <span className={`dm-chain-role ${step.color}`}>{step.role}</span>
+                              <span
+                                className={`dm-chain-role ${step.color}`}
+                                title={step.title}
+                                style={step.autoApproved ? { opacity: 0.78, fontStyle: "italic" } : undefined}
+                              >
+                                {step.role}
+                                {step.autoApproved ? " (Auto)" : ""}
+                              </span>
                               {idx < rowChain.length - 1 && (
                                 <span className="dm-chain-arrow"> → </span>
                               )}
@@ -7085,7 +7075,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                           .map((s) => String(s ?? "-"))
                           .join(", ")}`}
                       >
-                        {rowApproved ? "Approved" : rowRejected ? "Rejected" : "Pending"}
+                        {rowApproved ? formatApprovedStatusLabel(row) : rowRejected ? "Rejected" : "Pending"}
                       </span>
                     </div>
                   </div>
