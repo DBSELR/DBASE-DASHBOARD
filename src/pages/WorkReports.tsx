@@ -737,6 +737,42 @@ const WorkReports: React.FC = () => {
     setMonths(list);
   };
 
+  const deduplicateReports = (rawReports: any[]): any[] => {
+    const formattedTickets = new Set<string>();
+    for (const r of rawReports) {
+      const dateKey = String(r?.[5] || "").trim();
+      const desc = String(r?.[4] || "").split("__")[0].trim();
+      const queueMatch = desc.match(/^(?:Closed\s+)?Ticket\s+#(\d+)\s*:/i);
+      if (queueMatch?.[1]) {
+        formattedTickets.add(`${dateKey}|${queueMatch[1]}`);
+      }
+    }
+
+    const result: any[] = [];
+    const seenExact = new Set<string>();
+
+    for (const r of rawReports) {
+      const dateKey = String(r?.[5] || "").trim();
+      const clientKey = String(r?.[1] || "").trim();
+      const desc = String(r?.[4] || "").split("__")[0].trim();
+
+      // Drop legacy "<ticketId>_..." row only when a formatted "(Closed )?Ticket #<ticketId>:" row exists for the same date
+      const legacyMatch = desc.match(/^(\d{4,})_/);
+      if (legacyMatch?.[1] && formattedTickets.has(`${dateKey}|${legacyMatch[1]}`)) {
+        continue;
+      }
+
+      const exactKey = `${dateKey}|${clientKey}|${desc.toLowerCase()}`;
+      if (seenExact.has(exactKey)) {
+        continue;
+      }
+      seenExact.add(exactKey);
+      result.push(r);
+    }
+
+    return result;
+  };
+
   const fetchReports = async (empCode: string, month: string) => {
     let searchMonth = month || getCurrentMonthYear();
     if (searchMonth && searchMonth.startsWith("Sept-")) {
@@ -749,7 +785,8 @@ const WorkReports: React.FC = () => {
         headers: getAuthHeaders(),
       });
       console.log("Fetch Reports Response:", res.data);
-      const reports = res.data || [];
+      const rawReports = Array.isArray(res.data) ? res.data : [];
+      const reports = deduplicateReports(rawReports);
       setReportList(reports);
 
       const loginEmpCode = _user?.empCode || _user?.EmpCode;

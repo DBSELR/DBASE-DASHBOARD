@@ -425,16 +425,6 @@ export default function AssignedTickets({ apiBase, fromDate, toDate, clientId, p
 
         if (up.status === "C") {
           try {
-            const desc = `${ticket.Remarks || ""}\nClosed Ticket: ${up.closingRemarks}`.trim();
-            const wrPayload = {
-              _TICKETID: String(ticket.TICKETID),
-              _EMPLOYEEID: String(empCode),
-              _CLIENT_NAME: String(ticket.Client),
-              _PROJECT_NAMEE: String(ticket.Project || ""),
-              _WORKDESCRIPTION: `${ticket.TICKETID}_${desc}`,
-              _SERVICE_TYPE: String(serviceType)
-            };
-
             // Queue activity for today's 6:30 PM work report
             workReportQueueService.addQueuedActivity(empCode, {
               type: "ticket",
@@ -446,8 +436,7 @@ export default function AssignedTickets({ apiBase, fromDate, toDate, clientId, p
               clientName: String(ticket.Client || ""),
               workLocation: String(serviceType).toLowerCase().includes("on-site") || String(serviceType).toLowerCase().includes("onsite") ? "On-Site" : "In-House",
               projectName: String(ticket.Project || ""),
-              serviceType: String(serviceType),
-              payload: wrPayload
+              serviceType: String(serviceType)
             });
 
             console.log("[AssignedTickets] Auto Work Report Queued Successfully for Ticket #", ticket.TICKETID);
@@ -474,15 +463,6 @@ export default function AssignedTickets({ apiBase, fromDate, toDate, clientId, p
     if (!activeWorkTicket) return;
 
     setLoading(true);
-    const payload = {
-      _TICKETID: activeWorkTicket.TICKETID,
-      _EMPLOYEEID: empCode,
-      _CLIENT_NAME: activeWorkTicket.Client,
-      _PROJECT_NAMEE: activeWorkTicket.Project,
-      _WORKDESCRIPTION: workDescription,
-      _SERVICE_TYPE: serviceType
-    };
-
     try {
       // Queue activity for today's 6:30 PM work report
       workReportQueueService.addQueuedActivity(empCode, {
@@ -495,8 +475,7 @@ export default function AssignedTickets({ apiBase, fromDate, toDate, clientId, p
         clientName: String(activeWorkTicket.Client || ""),
         workLocation: String(serviceType).toLowerCase().includes("on-site") || String(serviceType).toLowerCase().includes("onsite") ? "On-Site" : "In-House",
         projectName: String(activeWorkTicket.Project || ""),
-        serviceType: String(serviceType),
-        payload: payload
+        serviceType: String(serviceType)
       });
 
       setToast({ open: true, msg: "Work Report Queued for 6:30 PM submission", color: "success" });

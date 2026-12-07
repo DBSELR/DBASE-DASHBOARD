@@ -401,17 +401,7 @@ export default function DashboardButtons(props: Props) {
       console.log("[DashboardButtons] saveWorkReport: Proceeding with empty description (Optional)");
     }
 
-    const desc = `${workModal.ticket.Remarks || ""}\n${workDesc}`.trim();
     const closeRem = workModal.ticket.CloseRemark || "";
-
-    const payload = {
-      _TICKETID: String(workModal.ticket.TICKETID),
-      _EMPLOYEEID: String(empCode),
-      _CLIENT_NAME: String(workModal.ticket.Client),
-      _PROJECT_NAMEE: String(workModal.ticket.Project),
-      _WORKDESCRIPTION: `${workModal.ticket.TICKETID}_${desc}__${closeRem}`,
-      _SERVICE_TYPE: String(serviceType)
-    };
 
     try {
       // Queue activity for today's 6:30 PM work report
@@ -425,8 +415,7 @@ export default function DashboardButtons(props: Props) {
         clientName: String(workModal.ticket.Client || ""),
         workLocation: String(serviceType).toLowerCase().includes("on-site") || String(serviceType).toLowerCase().includes("onsite") ? "On-Site" : "In-House",
         projectName: String(workModal.ticket.Project || ""),
-        serviceType: String(serviceType),
-        payload: payload
+        serviceType: String(serviceType)
       });
 
       showToast("Activity queued for 6:30 PM Work Report", "success");

@@ -213,6 +213,7 @@ const LeaveDashboard: React.FC = () => {
 
   // Loading & logs
   const [loading, setLoading] = useState<boolean>(false);
+  const [exportingPdf, setExportingPdf] = useState<boolean>(false);
   const [rows, setRows] = useState<any[]>([]);
 
   // Balances states
@@ -1309,87 +1310,228 @@ const LeaveDashboard: React.FC = () => {
     showToast("Late comings PDF downloaded successfully.", "success");
   };
 
-  const exportPDF = () => {
+  const exportPDF = async () => {
     if (statusFilter === "LateComing") {
       exportLatePDF();
       return;
     }
 
-    if (rows.length === 0) {
-      showToast("No logs available to export for this month.", "danger");
-      return;
+    if (exportingPdf) return;
+    setExportingPdf(true);
+
+    try {
+      // Dynamically resolve period: uses current month by default (e.g. Dec-2026 now, Jan-2027 in Jan),
+      // or the selected month if the user picked a specific MMM-YYYY period.
+      const isYearFilter = selectedMonth.startsWith("Year-");
+      const parsedSelected = moment(selectedMonth, "MMM-YYYY", true);
+      const targetMoment = !isYearFilter && parsedSelected.isValid() ? parsedSelected : moment();
+      const periodLabel = targetMoment.format("MMM-YYYY");
+      const apiDate = targetMoment.isSame(moment(), "month")
+        ? moment().format("YYYY-MM-DD")
+        : targetMoment.startOf("month").format("YYYY-MM-DD");
+
+      // 1. Fetch active employees list with Designation, Department, Location
+      let rawEmployees: any[] = [];
+      try {
+        const res = await apiService.loadActiveEmployeesExport("");
+        const parsed = typeof res === "string" ? JSON.parse(res) : res;
+        rawEmployees = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.data)
+            ? parsed.data
+            : [];
+      } catch (err) {
+        console.warn("App_Get_ActiveEmployeesListExport failed, falling back to Load_Employees:", err);
+        const res = await apiService.loadEmployees("");
+        const parsed = typeof res === "string" ? JSON.parse(res) : res;
+        rawEmployees = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.data)
+            ? parsed.data
+            : [];
+      }
+
+      const activeEmployees = rawEmployees
+        .map((emp: any) => {
+          if (Array.isArray(emp)) {
+            const empCode = safeStr(emp[0]).trim();
+            const rawName = safeStr(emp[1]).trim();
+            const empName = rawName.replace(new RegExp(`^${empCode}\\s*-\\s*`, "i"), "").trim();
+            return {
+              empCode,
+              empName,
+              designation: safeStr(emp[2] || emp[3]).trim() || "-",
+              department: safeStr(emp[11] || emp[2]).trim() || "-",
+              location: safeStr(emp[21]).trim() || "-",
+            };
+          }
+          const empCode = safeStr(emp.EmpCode || emp.empCode || emp.EMPID || emp.id).trim();
+          const rawName = safeStr(emp.EmpName || emp.empName || emp.name).trim();
+          const empName = rawName.replace(new RegExp(`^${empCode}\\s*-\\s*`, "i"), "").trim();
+          return {
+            empCode,
+            empName,
+            designation: safeStr(emp.Designation || emp.designation).trim() || "-",
+            department: safeStr(emp.Department || emp.department).trim() || "-",
+            location: safeStr(emp.Location || emp.location || emp.WorkLocation).trim() || "-",
+          };
+        })
+        .filter(
+          (e) =>
+            e.empCode &&
+            e.empCode !== "0" &&
+            e.empName.toLowerCase() !== "all employees"
+        );
+
+      if (activeEmployees.length === 0) {
+        showToast("No active employees found to export.", "danger");
+        return;
+      }
+
+      // 2. Fetch Casual & Sick available balances for the target month in parallel batches
+      const headers = getAuthHeaders();
+      const fetchCategoryBalance = async (empCode: string, leaveCategory: "Casual" | "Sick") => {
+        try {
+          const res = await axios.get(`${API_BASE}Leave/GetLeaveBalance`, {
+            params: { empCode, leaveCategory, date: apiDate },
+            headers,
+          });
+          return Number(res.data?.balance ?? 0);
+        } catch {
+          return 0;
+        }
+      };
+
+      const records: Array<{
+        empCode: string;
+        empName: string;
+        designation: string;
+        department: string;
+        location: string;
+        period: string;
+        clAvailable: number;
+        slAvailable: number;
+      }> = [];
+
+      const batchSize = 10;
+      for (let i = 0; i < activeEmployees.length; i += batchSize) {
+        const batch = activeEmployees.slice(i, i + batchSize);
+        const batchResults = await Promise.all(
+          batch.map(async (emp) => {
+            const [clAvailable, slAvailable] = await Promise.all([
+              fetchCategoryBalance(emp.empCode, "Casual"),
+              fetchCategoryBalance(emp.empCode, "Sick"),
+            ]);
+            return {
+              ...emp,
+              period: periodLabel,
+              clAvailable,
+              slAvailable,
+            };
+          })
+        );
+        records.push(...batchResults);
+      }
+
+      // 3. Sort by CL Available descending (highest on top), tie-break by Emp Code ascending
+      records.sort((a, b) => {
+        if (b.clAvailable !== a.clAvailable) return b.clAvailable - a.clAvailable;
+        return String(a.empCode).localeCompare(String(b.empCode), undefined, { numeric: true });
+      });
+
+      // 4. Generate Landscape A4 PDF matching All_Employees_Casual_Leave_Balance PDF layout
+      const doc = new jsPDF({
+        orientation: "landscape",
+        unit: "mm",
+        format: "a4",
+      });
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(15);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`All Employees Casual & Sick Leave Available Balance (${periodLabel})`, 12.5, 15);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9.5);
+      doc.setTextColor(71, 85, 105);
+      doc.text(
+        `Total Active Employees: ${records.length}  |  Sorted by: CL Available (Highest to Lowest)  |  Generated: ${moment().format("DD-MM-YYYY")}`,
+        12.5,
+        21
+      );
+
+      const tableBody = records.map((row, idx) => [
+        idx + 1,
+        row.empCode,
+        row.empName,
+        row.designation,
+        row.department,
+        row.location,
+        row.period,
+        row.clAvailable,
+        row.slAvailable,
+      ]);
+
+      autoTable(doc, {
+        head: [[
+          "S.No",
+          "Emp Code",
+          "Employee Name",
+          "Designation",
+          "Department",
+          "Location",
+          "Period",
+          "CL Available (Days)",
+          "SL Available (Days)",
+        ]],
+        body: tableBody,
+        startY: 25,
+        margin: { left: 12.5, right: 12.5, top: 14, bottom: 14 },
+        theme: "striped",
+        headStyles: {
+          fillColor: [15, 118, 110],
+          textColor: [255, 255, 255],
+          fontStyle: "bold",
+          fontSize: 8.5,
+          halign: "left",
+          valign: "middle",
+          cellPadding: { top: 2.5, right: 2, bottom: 2.5, left: 2 },
+        },
+        bodyStyles: {
+          fontSize: 8.2,
+          textColor: [51, 65, 85],
+          valign: "middle",
+          cellPadding: { top: 2.3, right: 2, bottom: 2.3, left: 2 },
+        },
+        alternateRowStyles: {
+          fillColor: [241, 245, 249],
+        },
+        columnStyles: {
+          0: { cellWidth: 12, halign: "center" },
+          1: { cellWidth: 18, halign: "left" },
+          2: { cellWidth: 58, halign: "left" },
+          3: { cellWidth: 52, halign: "left" },
+          4: { cellWidth: 34, halign: "left" },
+          5: { cellWidth: 24, halign: "left" },
+          6: { cellWidth: 22, halign: "left" },
+          7: { cellWidth: 26, halign: "center", fontStyle: "bold", textColor: [15, 118, 110] },
+          8: { cellWidth: 26, halign: "center", fontStyle: "bold", textColor: [30, 64, 175] },
+        },
+        didParseCell: (hookData) => {
+          if (hookData.section === "head" && [0, 7, 8].includes(hookData.column.index)) {
+            hookData.cell.styles.halign = "center";
+          }
+        },
+      });
+
+      doc.save(`All_Employees_Leave_Balance_${periodLabel}.pdf`);
+      showToast(`Leave balance PDF (${periodLabel}) downloaded successfully.`, "success");
+    } catch (err) {
+      console.error("Failed to export leave balance PDF:", err);
+      showToast("Failed to export leave balance PDF. Please try again.", "danger");
+    } finally {
+      setExportingPdf(false);
     }
-
-    const doc = new jsPDF("portrait", "mm", "a4");
-
-    doc.setFontSize(18);
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(15, 23, 42);
-    doc.text("MONTH-END LEAVE REPORT", 14, 20);
-
-    doc.setFontSize(9.5);
-    doc.setFont("helvetica", "normal");
-    doc.setTextColor(100, 116, 139);
-    doc.text(`Employee Code : ${selectedEmpCode}`, 14, 28);
-    doc.text(`Employee Name : ${selectedEmpName}`, 14, 34);
-    doc.text(`Report Period : ${selectedMonth}`, 14, 40);
-    doc.text(`Generated On  : ${moment().format("DD-MM-YYYY HH:mm:ss")}`, 14, 46);
-
-    doc.setDrawColor(226, 232, 240);
-    doc.line(14, 50, 196, 50);
-
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(15, 23, 42);
-    doc.text("Leave Balances & Totals Summary", 14, 58);
-
-    const summaryData = [
-      ["Casual Leave", `${balances.cl.balance} Days`, `${balances.cl.used} Days Used (Month)`],
-      ["Sick Leave", `${balances.sl.balance} Days`, `${balances.sl.used} Days Used (Month)`],
-      ["Permission time", `${balances.perm.balance} Mins`, `${balances.perm.used} Mins Used (${balances.perm.usedSessions}/${balances.perm.maxSessions} sessions)`],
-      ["Late Comings", `${lateSummary.totalLateMins} Mins`, `${lateSummary.lateOccasions} Occasion(s) (${balances.grace.used}/4 Free Graces)`],
-      ["Loss of Pay (LOP)", "-", `${balances.lop.used} Days Used (Month)`]
-    ];
-
-    autoTable(doc, {
-      startY: 62,
-      head: [["Category", "Available Balance", "Used Metrics"]],
-      body: summaryData,
-      theme: "striped",
-      styles: { fontSize: 8.5 },
-      headStyles: { fillColor: [15, 23, 42] }
-    });
-
-    const nextY = (doc as any).lastAutoTable.finalY + 10;
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.setTextColor(15, 23, 42);
-    doc.text("Daily Leaves & Permissions Logs", 14, nextY);
-
-    const logBody = rows.map((r) => {
-      const normalized = normalizeRow(r);
-      if (!normalized) return [];
-      const pVal = parseInt(normalized.ptime, 10);
-      const duration = (normalized.isPerm && !isNaN(pVal) && pVal > 0) ? `${pVal} Mins` : `${normalized.days} Day(s)`;
-      return [
-        normalized.from === normalized.to ? normalized.from : `${normalized.from} to ${normalized.to}`,
-        getCategoryTypeDisplay(normalized.typeDisp, normalized.leaveCategory) || "-",
-        duration,
-        normalized.status || "-",
-        normalized.remarks || "-"
-      ];
-    }).filter((r) => r.length > 0);
-
-    autoTable(doc, {
-      startY: nextY + 4,
-      head: [["Date(s)", "Category / Type", "Duration", "Status", "Remarks / Reason"]],
-      body: logBody,
-      styles: { fontSize: 8 },
-      headStyles: { fillColor: [30, 41, 59] }
-    });
-
-    doc.save(`Leave_Report_${selectedEmpCode}_${selectedMonth}.pdf`);
-    showToast("PDF report downloaded successfully.", "success");
   };
 
   const selectedInitial = (selectedEmpName.replace(/^.*-\s*/, "").charAt(0) || "E").toUpperCase();
@@ -1419,9 +1561,22 @@ const LeaveDashboard: React.FC = () => {
             >
               <IonIcon icon={refreshOutline} />
             </button>
-            <button className="ld-header-action-btn" onClick={exportPDF}>
-              <IonIcon icon={downloadOutline} />
-              {statusFilter === "LateComing" ? "Export Late PDF" : "Export PDF"}
+            <button
+              className="ld-header-action-btn"
+              onClick={exportPDF}
+              disabled={exportingPdf}
+              style={exportingPdf ? { opacity: 0.75, cursor: "wait" } : undefined}
+            >
+              {exportingPdf ? (
+                <IonSpinner name="crescent" style={{ width: 14, height: 14 }} />
+              ) : (
+                <IonIcon icon={downloadOutline} />
+              )}
+              {exportingPdf
+                ? "Exporting..."
+                : statusFilter === "LateComing"
+                  ? "Export Late PDF"
+                  : "Export PDF"}
             </button>
           </div>
         </div>

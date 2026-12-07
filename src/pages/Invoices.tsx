@@ -5,7 +5,8 @@ import {
   IonGrid,
   IonRow,
   IonCol,
-  IonIcon
+  IonIcon,
+  IonToast
 } from "@ionic/react";
 import {
   downloadOutline,
@@ -35,41 +36,47 @@ import "./Invoices.css";
 
 const getUser = () => JSON.parse(localStorage.getItem("user") || "{}");
 
-// Color mapping matching the Angular project:
-// Part-B entries are RED (#dc2626)
-// 83, 80, AU (SDE), Transport/Freight bills are PURPLE (#7c3aed)
-// All other entries (Part-A, Part-C, Part-D, AMC, Software, etc.) are BLUE (#0066cc)
-const getCollegeColor = (college: string = "", description: string = "", index: number = 0, invoiceNo: string = "") => {
+type ToastType = "success" | "error" | "warning";
+let toastListener: ((msg: string, type: ToastType) => void) | null = null;
+const showToast = (msg: string, type: ToastType = "success") => {
+  if (toastListener) toastListener(msg, type);
+};
+
+// Color mapping:
+// Transport -> PURPLE (#7c3aed)
+// Stationery / Part-B -> RED (#dc2626)
+// Remaining all services -> BLUE (#0066cc)
+const getCollegeColor = (college: string = "", description: string = "", index: number = 0, invoiceNo: string = "", workType: string = "", selectedBillType: string = "") => {
   const text = `${college || ""} ${description || ""}`.toUpperCase();
-  const invNo = String(invoiceNo || "").trim();
+  const typeText = `${workType || ""} ${selectedBillType || ""}`.toUpperCase();
 
-  // Part-B is RED
+  // Transport is PURPLE
   if (
-    text.includes("PART-B") ||
-    text.includes("PART -B") ||
-    text.includes("PART B")
-  ) {
-    return "#dc2626"; // Red for Part-B
-  }
-
-  // 83, 80, AU (SDE), Transport / Freight are PURPLE
-  if (
-    invNo === "83" ||
-    invNo === "80" ||
-    text.includes("AU (SDE)") ||
-    text.includes("AU(SDE)") ||
+    typeText.includes("TRANSPORT") ||
     text.includes("TRANSPORT") ||
     text.includes("FREIGHT") ||
     text.includes("VEHICLE") ||
-    text.includes("T05") ||
-    text.includes("T06") ||
-    text.includes("T07") ||
-    text.includes("T08")
+    /\bT\d{2}\b/.test(text)
   ) {
     return "#7c3aed"; // Purple
   }
 
-  return "#0066cc"; // Blue
+  // Stationery / Part-B are RED
+  if (
+    typeText.includes("STATIONERY") ||
+    typeText.includes("STATIONARY") ||
+    text.includes("PART-B") ||
+    text.includes("PART -B") ||
+    text.includes("PART B") ||
+    text.includes("STATIONERY") ||
+    text.includes("STATIONARY") ||
+    text.includes("OMR BOOKLET") ||
+    text.includes("ANSWER BOOKLET")
+  ) {
+    return "#dc2626"; // Red
+  }
+
+  return "#0066cc"; // Blue for all remaining services
 };
 
 const formatDateForInput = (val: any) => {
@@ -169,6 +176,47 @@ function numberToWords(num: number): string {
   return res.trim();
 }
 
+const roundCurrency = (val: number) =>
+  Math.round(((Number(val) || 0) + Number.EPSILON) * 100) / 100;
+
+const isInvoiceSideHeading = (val: any) =>
+  val === "SH" || val === "true" || val === "1" || val === true || val === 1;
+
+const normalizeInvoiceNum = (val: any) => {
+  if (val === null || val === undefined || String(val).trim() === "") return "0";
+  const num = Number(val);
+  return Number.isNaN(num) ? String(val).trim() : String(num);
+};
+
+const dedupeInvoiceRows = (rows: any[]) => {
+  const validRows = (rows || []).filter(
+    (r: any) => (r[7] && String(r[7]).trim() !== "") || r[9] || r[10] || r[11] || r[6]
+  );
+  const seen = new Set<string>();
+  let currentSideHeading = "";
+
+  return validRows.filter((r: any) => {
+    const isSH = isInvoiceSideHeading(r[8]);
+    const sno = String(r[6] || "").trim();
+    const desc = String(r[7] || "").trim();
+    if (isSH) {
+      currentSideHeading = desc;
+    }
+    const key = [
+      isSH ? "SH" : currentSideHeading,
+      sno,
+      desc,
+      normalizeInvoiceNum(r[9]),
+      normalizeInvoiceNum(r[10]),
+      normalizeInvoiceNum(r[11])
+    ].join("||");
+
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
 const generateInvoicePDF = (
   invNo: string,
   finYr: string,
@@ -244,9 +292,20 @@ const generateInvoicePDF = (
   curY += 3;
 
   // 5. Table Data
-  const validRows = rows.filter((r: any) => (r[7] && String(r[7]).trim() !== "") || r[9] || r[10] || r[11] || r[6]);
+  const rawValidRows = rows.filter((r: any) => (r[7] && String(r[7]).trim() !== "") || r[9] || r[10] || r[11] || r[6]);
+  const validRows = dedupeInvoiceRows(rows);
+  const hadDuplicates = validRows.length < rawValidRows.length;
+  const effectiveTotalAmount = hadDuplicates
+    ? validRows.reduce((sum: number, r: any) => sum + (isInvoiceSideHeading(r[8]) ? 0 : (Number(r[11]) || 0)), 0)
+    : totalAmount;
+  const effectiveCgstAmount = hadDuplicates ? (effectiveTotalAmount * cgstP) / 100 : cgstAmount;
+  const effectiveSgstAmount = hadDuplicates ? (effectiveTotalAmount * sgstP) / 100 : sgstAmount;
+  const effectiveGrandTotal = hadDuplicates
+    ? effectiveTotalAmount + effectiveCgstAmount + effectiveSgstAmount
+    : grandTotal;
+
   const tableBody: any[] = validRows.map((r: any) => {
-    const isSH = r[8] === "SH" || r[8] === "true" || r[8] === "1" || r[8] === true;
+    const isSH = isInvoiceSideHeading(r[8]);
     return [
       { content: isSH ? "" : (r[6] || ""), styles: { fontStyle: isSH ? "bold" : "normal", halign: "center" } },
       { content: r[7] || "", styles: { fontStyle: isSH ? "bold" : "normal" } },
@@ -259,21 +318,21 @@ const generateInvoicePDF = (
   // Add Totals Rows
   tableBody.push([
     { content: "TOTAL AMOUNT", colSpan: 4, styles: { halign: "right", fontStyle: "bold" } },
-    { content: totalAmount.toFixed(2), styles: { halign: "right", fontStyle: "bold" } }
+    { content: effectiveTotalAmount.toFixed(2), styles: { halign: "right", fontStyle: "bold" } }
   ]);
   tableBody.push([
     { content: `CGST (${cgstP}%)`, colSpan: 4, styles: { halign: "right", fontStyle: "bold" } },
-    { content: cgstAmount.toFixed(2), styles: { halign: "right" } }
+    { content: effectiveCgstAmount.toFixed(2), styles: { halign: "right" } }
   ]);
   tableBody.push([
     { content: `SGST ( ${sgstP}%)`, colSpan: 4, styles: { halign: "right", fontStyle: "bold" } },
-    { content: sgstAmount.toFixed(2), styles: { halign: "right" } }
+    { content: effectiveSgstAmount.toFixed(2), styles: { halign: "right" } }
   ]);
 
-  const wordsText = `Amount In Words : Rupees (in words) ${numberToWords(grandTotal)} Only.`;
+  const wordsText = `Amount In Words : Rupees (in words) ${numberToWords(effectiveGrandTotal)} Only.`;
   tableBody.push([
     { content: wordsText, colSpan: 4, styles: { halign: "left", fontStyle: "italic" } },
-    { content: grandTotal.toFixed(2), styles: { halign: "right", fontStyle: "bold" } }
+    { content: effectiveGrandTotal.toFixed(2), styles: { halign: "right", fontStyle: "bold" } }
   ]);
 
   autoTable(doc, {
@@ -455,7 +514,7 @@ const generateAbstractPDF = (
 };
 
 const ALLOWED_INVOICE_DESIGNATIONS = [
-  "director",
+  "senior operations manager",
   "in-charge f&a",
   "incharge f&a",
   "maintenance in-charge",
@@ -465,7 +524,19 @@ const ALLOWED_INVOICE_DESIGNATIONS = [
 
 const Invoices: React.FC = () => {
   const [mainTab, setMainTab] = useState("tracking");
+  const [toastMessage, setToastMessage] = useState("");
+  const [toastColor, setToastColor] = useState<"success" | "danger" | "warning">("success");
   const history = useHistory();
+
+  useEffect(() => {
+    toastListener = (msg: string, type: ToastType) => {
+      setToastColor(type === "error" ? "danger" : type === "warning" ? "warning" : "success");
+      setToastMessage(msg);
+    };
+    return () => {
+      toastListener = null;
+    };
+  }, []);
   const user = getUser();
   const userDesignation = String(user?.designation || user?.Designation || "").trim().toLowerCase();
   const isAuthorized = ALLOWED_INVOICE_DESIGNATIONS.includes(userDesignation);
@@ -502,66 +573,82 @@ const Invoices: React.FC = () => {
 
   return (
     <IonPage>
-      <IonContent className="inv-page-content">
-        <div className="inv-page-container">
-          <div className="inv-unified-shell">
-            {/* Hero Header */}
-            <div className="inv-hero-header">
-              <div className="inv-header-left">
-                <button
-                  className="inv-back-btn"
-                  onClick={() => history.push("/home")}
-                  title="Go to Home"
-                >
-                  <IonIcon icon={chevronBackOutline} />
-                </button>
-                <div>
-                  <h1 className="inv-header-title">Invoice Management</h1>
-                  <div className="inv-header-subtitle">
-                    <span className="inv-pulse-dot"></span>
-                    Financial Inward, Outward &amp; Status Tracking Hub
-                  </div>
-                </div>
-              </div>
-              <div className="inv-header-badge">
-                <IonIcon icon={receiptOutline} />
-                <span>{mainTab.toUpperCase()} MODE</span>
+      <IonContent className="inv-page-content inv-flat-mode">
+        <div className="inv-flat-shell">
+          {/* Hero Header */}
+          <div className="inv-hero-header">
+            <div className="inv-header-left">
+              <button
+                type="button"
+                className="inv-back-btn"
+                onClick={() => history.goBack()}
+                title="Back"
+              >
+                <IonIcon icon={chevronBackOutline} />
+              </button>
+              <div>
+                <h1 className="inv-header-title">Invoice Management</h1>
+                <p className="inv-header-subtitle">
+                  <span className="inv-pulse-dot" />
+                  FINANCIAL INWARD, OUTWARD &amp; STATUS TRACKING HUB
+                </p>
               </div>
             </div>
-
-            {/* Main Navigation Segment Tabs */}
-            <div className="inv-main-tabs-container">
-              <button
-                className={`inv-main-tab-btn ${mainTab === "tracking" ? "active" : ""}`}
-                onClick={() => setMainTab("tracking")}
-              >
-                <IonIcon icon={documentTextOutline} className="inv-tab-icon" />
-                <span>Invoice Tracking</span>
-              </button>
-              <button
-                className={`inv-main-tab-btn ${mainTab === "inward" ? "active" : ""}`}
-                onClick={() => setMainTab("inward")}
-              >
-                <IonIcon icon={arrowDownCircleOutline} className="inv-tab-icon" />
-                <span>Inward Invoices</span>
-              </button>
-              <button
-                className={`inv-main-tab-btn ${mainTab === "outward" ? "active" : ""}`}
-                onClick={() => setMainTab("outward")}
-              >
-                <IonIcon icon={arrowUpCircleOutline} className="inv-tab-icon" />
-                <span>Outward Invoices</span>
-              </button>
-            </div>
-
-            {/* Tab Content */}
-            <div className="inv-content-body">
-              {mainTab === "tracking" && <TrackingTab />}
-              {mainTab === "inward" && <InwardTab />}
-              {mainTab === "outward" && <OutwardTab />}
+            <div className="inv-header-badge">
+              <IonIcon icon={documentTextOutline} />
+              <span>
+                {mainTab === "tracking"
+                  ? "TRACKING MODE"
+                  : mainTab === "inward"
+                    ? "INWARD MODE"
+                    : "OUTWARD MODE"}
+              </span>
             </div>
           </div>
+
+          {/* Main Tabs */}
+          <div className="inv-main-tabs-container">
+            <button
+              type="button"
+              className={`inv-main-tab-btn ${mainTab === "tracking" ? "active" : ""}`}
+              onClick={() => setMainTab("tracking")}
+            >
+              <IonIcon icon={documentTextOutline} className="inv-tab-icon" />
+              <span>Invoice Tracking</span>
+            </button>
+            <button
+              type="button"
+              className={`inv-main-tab-btn ${mainTab === "inward" ? "active" : ""}`}
+              onClick={() => setMainTab("inward")}
+            >
+              <IonIcon icon={arrowDownCircleOutline} className="inv-tab-icon" />
+              <span>Inward Invoices</span>
+            </button>
+            <button
+              type="button"
+              className={`inv-main-tab-btn ${mainTab === "outward" ? "active" : ""}`}
+              onClick={() => setMainTab("outward")}
+            >
+              <IonIcon icon={arrowUpCircleOutline} className="inv-tab-icon" />
+              <span>Outward Invoices</span>
+            </button>
+          </div>
+
+          {/* Tab Content */}
+          <div className="inv-flat-body">
+            {mainTab === "tracking" && <TrackingTab />}
+            {mainTab === "inward" && <InwardTab />}
+            {mainTab === "outward" && <OutwardTab />}
+          </div>
         </div>
+
+        <IonToast
+          isOpen={!!toastMessage}
+          message={toastMessage}
+          color={toastColor}
+          duration={2000}
+          onDidDismiss={() => setToastMessage("")}
+        />
       </IonContent>
     </IonPage>
   );
@@ -608,6 +695,10 @@ const TrackingTab = () => {
 
   useEffect(() => {
     if (finYr) {
+      if (billType === "Miscellaneous") {
+        setAbstractData([]);
+        return;
+      }
       axios.get(`${API_BASE}Invoices/LoadInvoiceStatusAbstract?FinYr=${finYr}&gWorkMode=${billType}`)
         .then(res => setAbstractData(res.data))
         .catch(console.error);
@@ -618,8 +709,9 @@ const TrackingTab = () => {
     if (finYr) {
       const clientParam = selectedFilter ? (selectedFilter.client.trim() === "TOTAL" ? "ALL" : selectedFilter.client.trim()) : "ALL";
       const statusParam = selectedFilter ? selectedFilter.status : "ALL";
+      const workTypeParam = billType === "Miscellaneous" ? "Select Bill Type" : billType;
 
-      axios.get(`${API_BASE}Invoices/LoadInvoiceBillsDetails?client=${clientParam}&FinYr=${finYr}&workType=${billType}&gInv_Status=${statusParam}`)
+      axios.get(`${API_BASE}Invoices/LoadInvoiceBillsDetails?client=${clientParam}&FinYr=${finYr}&workType=${workTypeParam}&gInv_Status=${statusParam}`)
         .then(res => setBillsDetails(res.data))
         .catch(err => {
           console.error(err);
@@ -654,235 +746,217 @@ const TrackingTab = () => {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 90px)" }}>
-      {/* Filters Card */}
-      <div className="inv-card" style={{ marginBottom: "6px", padding: "6px 10px", flexShrink: 0 }}>
-        <div className="inv-filter-bar">
-          <div className="inv-form-group">
-            <FormLabel required>Fin. Year</FormLabel>
-            <select className="inv-select" value={finYr} onChange={e => setFinYr(e.target.value)}>
-              {finYrs.map((yr, i) => <option key={i} value={yr}>{yr}</option>)}
-            </select>
-          </div>
-          <div className="inv-form-group">
-            <FormLabel required>Bill Type</FormLabel>
-            <select className="inv-select" value={billType} onChange={e => setBillType(e.target.value)}>
-              {billTypes.map((bt, i) => <option key={i} value={bt}>{bt}</option>)}
-            </select>
-            {billType && billType !== "Select Bill Type" && actualAmount !== null && (
-              <div className="inv-actual-amount-text">
-                {billType} Amount - {actualAmount.balance}
-              </div>
-            )}
-          </div>
-          <div className="inv-form-group">
-            <FormLabel required>Inv. Date From</FormLabel>
-            <input type="date" className="inv-input" value={fromDate} onChange={e => setFromDate(e.target.value)} />
-          </div>
-          <div className="inv-form-group">
-            <FormLabel required>Inv. Date To</FormLabel>
-            <input type="date" className="inv-input" value={toDate} onChange={e => setToDate(e.target.value)} />
-          </div>
-          <div className="inv-form-group">
-            <button
-              type="button"
-              className="inv-btn inv-btn-primary"
-              style={{ width: "100%", height: "34px" }}
-              onClick={handleDownload}
-            >
-              <IonIcon icon={downloadOutline} style={{ fontSize: "16px" }} />
-              <span>DOWNLOAD CSV</span>
-            </button>
-          </div>
+    <div className="inv-trk-shell">
+      {/* Filters Bar */}
+      <div className="inv-trk-filter-bar">
+        <div className={`inv-trk-field ${finYr ? "has-val" : ""}`}>
+          <label className="inv-trk-floating-label">
+            Fin. Year<span className="req">*</span>
+          </label>
+          <select className="inv-trk-control" value={finYr} onChange={e => setFinYr(e.target.value)}>
+            {finYrs.map((yr, i) => <option key={i} value={yr}>{yr}</option>)}
+          </select>
+        </div>
+
+        <div className={`inv-trk-field ${billType && billType !== "Select Bill Type" ? "has-val" : ""}`}>
+          <label className="inv-trk-floating-label">
+            Bill Type<span className="req">*</span>
+          </label>
+          <select className="inv-trk-control" value={billType} onChange={e => setBillType(e.target.value)}>
+            {billTypes.map((bt, i) => <option key={i} value={bt}>{bt}</option>)}
+          </select>
+          {billType && billType !== "Select Bill Type" && actualAmount !== null && (
+            <div className="inv-actual-amount-text">
+              {billType} Amount - ₹ {actualAmount.balance.toLocaleString('en-IN')}
+            </div>
+          )}
+        </div>
+
+        <div className={`inv-trk-field ${fromDate ? "has-val" : ""}`}>
+          <label className="inv-trk-floating-label">
+            Inv. Date From<span className="req">*</span>
+          </label>
+          <input
+            type={fromDate ? "date" : "text"}
+            placeholder="Inv. Date From*"
+            onFocus={e => (e.currentTarget.type = "date")}
+            onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+            className="inv-trk-control"
+            value={fromDate}
+            onChange={e => setFromDate(e.target.value)}
+          />
+        </div>
+
+        <div className={`inv-trk-field ${toDate ? "has-val" : ""}`}>
+          <label className="inv-trk-floating-label">
+            Inv. Date To<span className="req">*</span>
+          </label>
+          <input
+            type={toDate ? "date" : "text"}
+            placeholder="Inv. Date To*"
+            onFocus={e => (e.currentTarget.type = "date")}
+            onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+            className="inv-trk-control"
+            value={toDate}
+            onChange={e => setToDate(e.target.value)}
+          />
+        </div>
+
+        <div className="inv-trk-download-wrap">
+          <button
+            type="button"
+            className="inv-trk-download-btn"
+            onClick={handleDownload}
+          >
+            DOWNLOAD
+          </button>
         </div>
       </div>
 
-      {/* Split Grid: 50% Left Abstract Table + 50% Right Details Feed */}
-      <div className="inv-split-grid">
-        {/* Left Column: Abstract Summary Table */}
-        <div className="inv-card inv-split-card">
-          <div className="inv-card-header">
-            <h3 className="inv-card-title">
-              <IonIcon icon={listOutline} />
-              Invoice Status Abstract
-            </h3>
-            <span className="inv-card-subtitle">{abstractData.length} records</span>
+      {/* Split Grid: Left Abstract Cards + Right Invoice Details Cards */}
+      <div className="inv-trk-split">
+        {/* Left Column: Abstract Summary Cards */}
+        <div className="inv-trk-col">
+          <div className="inv-trk-col-header inv-trk-abstract-header">
+            <span>RAISED</span>
+            <span>INPROGRESS</span>
+            <span>SETTLED</span>
           </div>
 
-          <div className="inv-table-wrapper inv-scrollable">
-            <table className="inv-table">
-              <thead>
-                <tr>
-                  <th style={{ width: "38%" }}>CATEGORY / CLIENT</th>
-                  <th style={{ width: "20%", textAlign: "center" }}>RAISED</th>
-                  <th style={{ width: "21%", textAlign: "center" }}>INPROGRESS</th>
-                  <th style={{ width: "21%", textAlign: "center" }}>SETTLED</th>
-                </tr>
-              </thead>
-              <tbody>
-                {abstractData.map((row, i) => (
-                  <tr key={i}>
-                    <td style={{ fontWeight: "700", color: "#0f172a" }}>
-                      {row[0]}
-                    </td>
-                    <td
-                      style={{
-                        textAlign: "right",
-                        paddingRight: "8px",
-                        backgroundColor: isSelected(row[0], 'RAISED') ? '#e0f2fe' : 'transparent',
-                        transition: 'background-color 0.2s'
-                      }}
-                    >
-                      {row[2] ? (
-                        <span
-                          onClick={() => setSelectedFilter({ client: row[0], status: 'RAISED' })}
-                          style={{
-                            cursor: 'pointer',
-                            color: '#0066cc',
-                            fontWeight: isSelected(row[0], 'RAISED') ? '800' : '600',
-                            fontSize: '13px',
-                            textDecoration: 'underline'
-                          }}
-                          title={`Click to view Raised invoices for ${row[0]}`}
-                        >
-                          {row[2]}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td
-                      style={{
-                        textAlign: "right",
-                        paddingRight: "8px",
-                        backgroundColor: isSelected(row[0], 'INPROGRESS') ? '#e0f2fe' : 'transparent',
-                        transition: 'background-color 0.2s'
-                      }}
-                    >
-                      {row[1] ? (
-                        <span
-                          onClick={() => setSelectedFilter({ client: row[0], status: 'INPROGRESS' })}
-                          style={{
-                            cursor: 'pointer',
-                            color: '#0066cc',
-                            fontWeight: isSelected(row[0], 'INPROGRESS') ? '800' : '600',
-                            fontSize: '13px',
-                            textDecoration: 'underline'
-                          }}
-                          title={`Click to view Inprogress invoices for ${row[0]}`}
-                        >
-                          {row[1]}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td
-                      style={{
-                        textAlign: "right",
-                        paddingRight: "8px",
-                        backgroundColor: isSelected(row[0], 'SETTLED') ? '#e0f2fe' : 'transparent',
-                        transition: 'background-color 0.2s'
-                      }}
-                    >
-                      {row[3] ? (
-                        <span
-                          onClick={() => setSelectedFilter({ client: row[0], status: 'SETTLED' })}
-                          style={{
-                            cursor: 'pointer',
-                            color: '#0066cc',
-                            fontWeight: isSelected(row[0], 'SETTLED') ? '800' : '600',
-                            fontSize: '13px',
-                            textDecoration: 'underline'
-                          }}
-                          title={`Click to view Settled invoices for ${row[0]}`}
-                        >
-                          {row[3]}
-                        </span>
-                      ) : null}
-                    </td>
-                  </tr>
-                ))}
-                {abstractData.length === 0 && (
-                  <tr>
-                    <td colSpan={4} style={{ textAlign: "center", color: "#94a3b8", padding: "20px" }}>
-                      No abstract data available for selected year
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+          <div className="inv-trk-scroll-list inv-scrollable">
+            {abstractData.map((row, i) => (
+              <div key={i} className="inv-trk-abstract-card">
+                <div className="inv-trk-card-tag">{row[0]}</div>
+                <div className="inv-trk-abstract-vals">
+                  <div
+                    className={`inv-trk-val-cell ${isSelected(row[0], 'RAISED') ? 'selected' : ''}`}
+                    onClick={() => row[2] && setSelectedFilter({ client: row[0], status: 'RAISED' })}
+                    title={row[2] ? `Click to view Raised invoices for ${row[0]}` : undefined}
+                  >
+                    {row[2] ? <span className="inv-trk-val-link">{row[2]}</span> : null}
+                  </div>
+                  <div
+                    className={`inv-trk-val-cell ${isSelected(row[0], 'INPROGRESS') ? 'selected' : ''}`}
+                    onClick={() => row[1] && setSelectedFilter({ client: row[0], status: 'INPROGRESS' })}
+                    title={row[1] ? `Click to view Inprogress invoices for ${row[0]}` : undefined}
+                  >
+                    {row[1] ? <span className="inv-trk-val-link">{row[1]}</span> : null}
+                  </div>
+                  <div
+                    className={`inv-trk-val-cell ${isSelected(row[0], 'SETTLED') ? 'selected' : ''}`}
+                    onClick={() => row[3] && setSelectedFilter({ client: row[0], status: 'SETTLED' })}
+                    title={row[3] ? `Click to view Settled invoices for ${row[0]}` : undefined}
+                  >
+                    {row[3] ? <span className="inv-trk-val-link">{row[3]}</span> : null}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {abstractData.length === 0 && (
+              <div className="inv-trk-empty">
+                No abstract data available for selected year
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Right Column: Invoice Details Feed */}
-        <div className="inv-card inv-split-card">
-          <div className="inv-card-header">
-            <div>
-              <h3 className="inv-card-title">
-                <IonIcon icon={receiptOutline} />
-                Invoice Details
-                {selectedFilter && (
-                  <span className="inv-badge inv-badge-raised" style={{ marginLeft: "6px", textTransform: "none" }}>
-                    {selectedFilter.status} &bull; {selectedFilter.client}
-                  </span>
-                )}
-              </h3>
-            </div>
+        {/* Right Column: Invoice Details Cards */}
+        <div className="inv-trk-col">
+          <div className="inv-trk-col-header inv-trk-details-header">
+            <span>INVOICE DETAILS</span>
             {selectedFilter && (
-              <button
-                type="button"
-                onClick={() => setSelectedFilter(null)}
-                className="inv-btn inv-btn-danger-outline inv-btn-sm"
-              >
-                <IonIcon icon={closeOutline} />
-                <span>Clear Filter</span>
-              </button>
+              <span className="inv-trk-filter-pill">
+                <span>{selectedFilter.status} &bull; {selectedFilter.client}</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFilter(null)}
+                  className="inv-trk-filter-clear"
+                  title="Clear Filter"
+                >
+                  <IonIcon icon={closeOutline} />
+                </button>
+              </span>
             )}
           </div>
 
-          <div className="inv-bill-feed inv-scrollable">
+          <div className="inv-trk-scroll-list inv-scrollable">
             {billsDetails.map((bill, i) => {
-              const itemColor = getCollegeColor(bill[1], bill[7], i, bill[2]);
+              const itemColor = getCollegeColor(bill[1], bill[7], i, bill[2], bill[3], billType);
+              const submitVal = formatDateForInput(bill[5]);
+              const settleVal = formatDateForInput(bill[6]);
               return (
-                <div key={i} className="inv-bill-card" style={{ borderLeft: `3px solid ${itemColor}` }}>
-                  <div style={{ fontWeight: "700", color: "#000000", fontSize: "13.5px", marginBottom: "3px" }}>
+                <div key={i} className="inv-trk-detail-card">
+                  <div className="inv-trk-card-tag">
                     {bill[2]} -- {bill[0]} -- {bill[4]}/-
                   </div>
-                  <div style={{ color: itemColor, fontWeight: 600, fontSize: "12px", marginBottom: "5px", lineHeight: "1.3" }}>
+                  <div className="inv-trk-detail-desc" style={{ color: itemColor }}>
                     {bill[1]} -- {bill[7]}
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", marginTop: "2px", alignItems: "center" }}>
-                    <div>
+                  <div className="inv-trk-date-row">
+                    <div className="inv-trk-date-box">
                       <input
-                        type="date"
-                        className="inv-input"
+                        type={submitVal ? "date" : "text"}
                         placeholder="Submit Date"
-                        value={formatDateForInput(bill[5])}
+                        onFocus={e => (e.currentTarget.type = "date")}
+                        onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+                        className="inv-trk-date-input"
+                        value={submitVal}
                         onChange={(e) => {
                           const updated = [...billsDetails];
                           updated[i][5] = e.target.value;
                           setBillsDetails(updated);
                         }}
-                        style={{ padding: "3px 6px", fontSize: "12px", height: "28px" }}
                       />
+                      {submitVal && (
+                        <button
+                          type="button"
+                          className="inv-trk-date-clear"
+                          title="Clear Submit Date"
+                          onClick={() => {
+                            const updated = [...billsDetails];
+                            updated[i][5] = "";
+                            setBillsDetails(updated);
+                          }}
+                        >
+                          <IonIcon icon={closeOutline} />
+                        </button>
+                      )}
                     </div>
-                    <div>
+                    <div className="inv-trk-date-box">
                       <input
-                        type="date"
-                        className="inv-input"
+                        type={settleVal ? "date" : "text"}
                         placeholder="Settle Date"
-                        value={formatDateForInput(bill[6])}
+                        onFocus={e => (e.currentTarget.type = "date")}
+                        onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+                        className="inv-trk-date-input"
+                        value={settleVal}
                         onChange={(e) => {
                           const updated = [...billsDetails];
                           updated[i][6] = e.target.value;
                           setBillsDetails(updated);
                         }}
-                        style={{ padding: "3px 6px", fontSize: "12px", height: "28px" }}
                       />
+                      {settleVal && (
+                        <button
+                          type="button"
+                          className="inv-trk-date-clear"
+                          title="Clear Settle Date"
+                          onClick={() => {
+                            const updated = [...billsDetails];
+                            updated[i][6] = "";
+                            setBillsDetails(updated);
+                          }}
+                        >
+                          <IonIcon icon={closeOutline} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
               );
             })}
             {billsDetails.length === 0 && (
-              <div style={{ textAlign: "center", padding: "30px 16px", color: "#94a3b8" }}>
+              <div className="inv-trk-empty">
                 <IonIcon icon={receiptOutline} style={{ fontSize: "32px", marginBottom: "6px", opacity: 0.5 }} />
                 <p style={{ margin: 0, fontSize: "13.5px", fontWeight: 500 }}>No invoice records found for current criteria</p>
               </div>
@@ -901,25 +975,25 @@ const InwardTab = () => {
   const [subTab, setSubTab] = useState("entry");
 
   return (
-    <div>
-      <div className="inv-subtabs-container">
+    <div className="inv-inw-shell">
+      <div className="inv-flat-subtabs">
         <button
-          className={`inv-subtab-btn ${subTab === "entry" ? "active" : ""}`}
+          type="button"
+          className={`inv-flat-subtab ${subTab === "entry" ? "active" : ""}`}
           onClick={() => setSubTab("entry")}
         >
-          <IonIcon icon={createOutline} className="inv-subtab-icon" />
-          <span>Inward Entry</span>
+          Inward Entry
         </button>
         <button
-          className={`inv-subtab-btn ${subTab === "payment" ? "active" : ""}`}
+          type="button"
+          className={`inv-flat-subtab ${subTab === "payment" ? "active" : ""}`}
           onClick={() => setSubTab("payment")}
         >
-          <IonIcon icon={walletOutline} className="inv-subtab-icon" />
-          <span>Inward Payment</span>
+          Inward Payment
         </button>
       </div>
 
-      <div>
+      <div className="inv-inw-body">
         {subTab === "entry" && <InwardEntry />}
         {subTab === "payment" && <InwardPayment />}
       </div>
@@ -1010,30 +1084,46 @@ const InwardEntry = () => {
   };
 
   const handleSave = () => {
+    const formattedInvoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(String(invoiceDate || "").trim())
+      ? String(invoiceDate).trim().split("-").reverse().join("-")
+      : String(invoiceDate || "");
+
     const payload = {
-      _BillType: billType,
-      _InWardRefNo: inwardRefNo || "",
-      _InvoiceNo: invoiceNo,
-      _InvoiceDt: invoiceDate,
-      _Vendor: vendor,
-      _Description: description,
-      _CGST: cgst,
-      _SGST: sgst,
-      _IGST: igst,
-      _VendorForClient: client,
-      _Amount: amount,
-      _TotalAmount: amount + cgst + sgst + igst,
-      _CID: cid || "",
-      _BillStatus: billStatus || "TO BE SUBMIT",
-      _Ident: ident || "0"
+      _BillType: String(billType || ""),
+      _InWardRefNo: String(inwardRefNo || ""),
+      _InvoiceNo: String(invoiceNo || ""),
+      _InvoiceDt: formattedInvoiceDate,
+      _Vendor: String(vendor || ""),
+      _Description: String(description || ""),
+      _CGST: String(cgst ?? 0),
+      _SGST: String(sgst ?? 0),
+      _IGST: String(igst ?? 0),
+      _VendorForClient: String(client || ""),
+      _Amount: String(amount ?? 0),
+      _TotalAmount: String((amount || 0) + (cgst || 0) + (sgst || 0) + (igst || 0)),
+      _CID: String(cid || ""),
+      _BillStatus: String(billStatus || "TO BE SUBMIT"),
+      _Ident: String(ident || "0")
     };
     axios.post(`${API_BASE}Invoices/Save_InWardBill`, payload)
-      .then(res => {
-        alert("Saved successfully!");
+      .then(() => {
+        showToast("Saved successfully!", "success");
         clearForm();
         loadInwardBills();
       })
-      .catch(console.error);
+      .catch(err => {
+        console.error(err);
+        const respData = err?.response?.data;
+        const detail =
+          respData?.errors
+            ? JSON.stringify(respData.errors)
+            : respData?.title ||
+            respData?.message ||
+            (typeof respData === "string" ? respData : respData ? JSON.stringify(respData) : "") ||
+            err?.message ||
+            "";
+        showToast(detail ? `Failed to save inward bill: ${detail}` : "Failed to save inward bill.", "error");
+      });
   };
 
   const clearForm = () => {
@@ -1054,152 +1144,156 @@ const InwardEntry = () => {
     setActualAmount(null);
   };
 
+  const totalVal = amount + cgst + sgst + igst;
+
   return (
-    <div>
-      <div className="inv-card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "6px" }}>
-        <div>
-          <h3 className="inv-card-title">
-            <IonIcon icon={createOutline} />
-            Inward Bill Entry Form
-          </h3>
-          <span className="inv-card-subtitle">Fill bill particulars below</span>
+    <div className="inv-inw-entry-wrap inv-inw-entry-only">
+      {/* Row 1: Bill Type, Invoice No, Invoice Date, Vendor, For Client */}
+      <div className="inv-inw-row1">
+        <div className={`inv-inw-field ${billType ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Bill Type*</label>
+          <select className="inv-inw-control" value={billType} onChange={e => setBillType(e.target.value)}>
+            <option value="">Bill Type*</option>
+            {billTypes.map((b, i) => <option key={i} value={b}>{b}</option>)}
+          </select>
+          {billType && actualAmount !== null && (
+            <div className="inv-actual-amount-text">
+              Balance Due: ₹ {actualAmount.balance.toLocaleString('en-IN')}
+            </div>
+          )}
         </div>
-        {billType && actualAmount && (
-          <div className="inv-balance-breakdown-bar" title="Calculated from Total Inward Bills minus Total Payments Paid">
-            <span className="inv-breakdown-tag inv-tag-bills">
-              Total Inward Bills: <strong>₹ {actualAmount.totalBills.toLocaleString('en-IN')}</strong>
-            </span>
-            <span className="inv-breakdown-op">−</span>
-            <span className="inv-breakdown-tag inv-tag-paid">
-              Total Paid: <strong>₹ {actualAmount.totalPaid.toLocaleString('en-IN')}</strong>
-            </span>
-            <span className="inv-breakdown-op">=</span>
-            <span className="inv-breakdown-tag inv-tag-balance">
-              {billType} Balance Due: <strong>₹ {actualAmount.balance.toLocaleString('en-IN')}</strong>
-            </span>
-          </div>
-        )}
+
+        <div className={`inv-inw-field ${invoiceNo ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Invoice No*</label>
+          <input
+            type="text"
+            placeholder="Invoice No*"
+            className="inv-inw-control"
+            value={invoiceNo}
+            onChange={e => setInvoiceNo(e.target.value)}
+          />
+        </div>
+
+        <div className={`inv-inw-field ${invoiceDate ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Invoice Date*</label>
+          <input
+            type={invoiceDate ? "date" : "text"}
+            placeholder="Invoice Date*"
+            onFocus={e => (e.currentTarget.type = "date")}
+            onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+            className="inv-inw-control"
+            value={invoiceDate}
+            onChange={e => setInvoiceDate(e.target.value)}
+          />
+          <div className="inv-inw-date-hint">MM/DD/YYYY</div>
+        </div>
+
+        <div className={`inv-inw-field ${vendor ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Vendor*</label>
+          <select className="inv-inw-control" value={vendor} onChange={e => setVendor(e.target.value)}>
+            <option value="">Vendor*</option>
+            {vendors.map((v, i) => <option key={i} value={v[0]}>{v[0]}</option>)}
+          </select>
+        </div>
+
+        <div className={`inv-inw-field ${client ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">For Client*</label>
+          <select className="inv-inw-control" value={client} onChange={e => setClient(e.target.value)}>
+            <option value="">For Client*</option>
+            {clients.map((c, i) => <option key={i} value={c[0]}>{c[0]}</option>)}
+          </select>
+        </div>
       </div>
 
-      <IonRow>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Bill Type</FormLabel>
-            <select className="inv-select" value={billType} onChange={e => setBillType(e.target.value)}>
-              <option value="">Select Type</option>
-              {billTypes.map((b, i) => <option key={i} value={b}>{b}</option>)}
-            </select>
-            {billType && actualAmount !== null && (
-              <div className="inv-actual-amount-text" title="Total Inward Bills − Total Paid = Balance Due">
-                Balance Due: ₹ {actualAmount.balance.toLocaleString('en-IN')}
-              </div>
-            )}
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Invoice No</FormLabel>
-            <input type="text" placeholder="Invoice No" className="inv-input" value={invoiceNo} onChange={e => setInvoiceNo(e.target.value)} />
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Invoice Date</FormLabel>
-            <input type="date" className="inv-input" value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} />
-            <div className="inv-date-hint">MM/DD/YYYY</div>
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Vendor</FormLabel>
-            <select className="inv-select" value={vendor} onChange={e => setVendor(e.target.value)}>
-              <option value="">Select Vendor</option>
-              {vendors.map((v, i) => <option key={i} value={v[0]}>{v[0]}</option>)}
-            </select>
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>For Client</FormLabel>
-            <select className="inv-select" value={client} onChange={e => setClient(e.target.value)}>
-              <option value="">Select Client</option>
-              {clients.map((c, i) => <option key={i} value={c[0]}>{c[0]}</option>)}
-            </select>
-          </div>
-        </IonCol>
-      </IonRow>
+      {/* Row 2: Description, Amount, CGST, SGST, IGST, Total */}
+      <div className="inv-inw-row2">
+        <div className={`inv-inw-field ${description ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Description*</label>
+          <input
+            type="text"
+            placeholder="Description*"
+            className="inv-inw-control"
+            value={description}
+            onChange={e => setDescription(e.target.value)}
+          />
+        </div>
 
-      <IonRow>
-        <IonCol size="12" sizeMd="4">
-          <div className="inv-form-group">
-            <FormLabel required>Description</FormLabel>
-            <input type="text" placeholder="Enter description..." className="inv-input" value={description} onChange={e => setDescription(e.target.value)} />
-          </div>
-        </IonCol>
-        <IonCol size="6" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Amount</FormLabel>
-            <input type="number" placeholder="0" className="inv-input" value={amount || ""} onChange={e => setAmount(Number(e.target.value))} />
-          </div>
-        </IonCol>
-        <IonCol size="6" sizeMd="1.5">
-          <div className="inv-form-group">
-            <FormLabel required>CGST</FormLabel>
-            <input type="number" placeholder="0" className="inv-input" value={cgst || ""} onChange={e => setCgst(Number(e.target.value))} />
-          </div>
-        </IonCol>
-        <IonCol size="6" sizeMd="1.5">
-          <div className="inv-form-group">
-            <FormLabel required>SGST</FormLabel>
-            <input type="number" placeholder="0" className="inv-input" value={sgst || ""} onChange={e => setSgst(Number(e.target.value))} />
-          </div>
-        </IonCol>
-        <IonCol size="6" sizeMd="1.5">
-          <div className="inv-form-group">
-            <FormLabel required>IGST</FormLabel>
-            <input type="number" placeholder="0" className="inv-input" value={igst || ""} onChange={e => setIgst(Number(e.target.value))} />
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="1.5">
-          <div className="inv-form-group">
-            <FormLabel required>Total</FormLabel>
-            <input
-              type="number"
-              className="inv-input"
-              style={{ fontWeight: "800", color: "#dc2626", background: "#fef2f2", borderColor: "#fecaca" }}
-              readOnly
-              value={amount + cgst + sgst + igst}
-            />
-          </div>
-        </IonCol>
-      </IonRow>
+        <div className={`inv-inw-field ${amount ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Amount*</label>
+          <input
+            type="number"
+            placeholder="Amount*"
+            className="inv-inw-control"
+            value={amount || ""}
+            onChange={e => setAmount(Number(e.target.value))}
+          />
+        </div>
 
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", margin: "6px 0 8px" }}>
-        <button type="button" className="inv-btn inv-btn-danger-outline inv-btn-sm" onClick={clearForm}>
+        <div className={`inv-inw-field ${cgst ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">CGST*</label>
+          <input
+            type="number"
+            placeholder="CGST*"
+            className="inv-inw-control"
+            value={cgst || ""}
+            onChange={e => setCgst(Number(e.target.value))}
+          />
+        </div>
+
+        <div className={`inv-inw-field ${sgst ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">SGST*</label>
+          <input
+            type="number"
+            placeholder="SGST*"
+            className="inv-inw-control"
+            value={sgst || ""}
+            onChange={e => setSgst(Number(e.target.value))}
+          />
+        </div>
+
+        <div className={`inv-inw-field ${igst ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">IGST*</label>
+          <input
+            type="number"
+            placeholder="IGST*"
+            className="inv-inw-control"
+            value={igst || ""}
+            onChange={e => setIgst(Number(e.target.value))}
+          />
+        </div>
+
+        <div className={`inv-inw-field ${totalVal ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Total*</label>
+          <input
+            type="number"
+            placeholder="Total*"
+            className="inv-inw-control inv-inw-total-readonly"
+            readOnly
+            value={totalVal || ""}
+          />
+        </div>
+      </div>
+
+      {/* Centered Save / Cancel Buttons */}
+      <div className="inv-inw-actions">
+        <button type="button" className="inv-inw-btn inv-inw-btn-save" onClick={handleSave}>
+          <IonIcon icon={downloadOutline} />
+          <span>{inwardRefNo || (ident && ident !== "0") ? "Update" : "Save"}</span>
+        </button>
+        <button type="button" className="inv-inw-btn inv-inw-btn-cancel" onClick={clearForm}>
           <IonIcon icon={closeOutline} />
           <span>Cancel</span>
         </button>
-        <button type="button" className="inv-btn inv-btn-primary inv-btn-sm" onClick={handleSave}>
-          <IonIcon icon={checkmarkCircleOutline} />
-          <span>Save Inward Bill</span>
-        </button>
       </div>
 
-      <div className="inv-card-header" style={{ marginTop: "6px" }}>
-        <h3 className="inv-card-title">
-          <IonIcon icon={listOutline} />
-          Inward Bills Registry
-        </h3>
-        <span className="inv-card-subtitle">{inwardBills.length} records (Click row to edit)</span>
-      </div>
-
-      <div className="inv-table-wrapper inv-scrollable" style={{ height: "calc(100vh - 290px)", maxHeight: "calc(100vh - 290px)", overflowY: "auto" }}>
-        <table className="inv-table">
+      {/* Inward Bills Table */}
+      <div className="inv-inw-table-wrap inv-scrollable">
+        <table className="inv-inw-table">
           <thead>
             <tr>
-              <th>InWard Ref No</th>
-              <th>Invoice No</th>
-              <th>Invoice Date</th>
+              <th>InWardRefNo</th>
+              <th>InvoiceNo</th>
+              <th>Invoice Dt</th>
               <th>Vendor</th>
               <th>Description</th>
               <th>Total Amount</th>
@@ -1209,15 +1303,13 @@ const InwardEntry = () => {
           <tbody>
             {inwardBills.map((b, i) => (
               <tr key={i} onClick={() => handleRowClick(b)} className="clickable-row" title="Click to auto-fill form">
-                <td className="inv-ref-red" style={{ color: "#ff0000", fontWeight: 700 }}>{b[2]}</td>
-                <td className="inv-ref-red" style={{ color: "#ff0000", fontWeight: 700 }}>{b[3]}</td>
-                <td>{b[4] ? b[4].split('T')[0] : ""}</td>
-                <td style={{ fontWeight: 600 }}>{b[5]}</td>
+                <td className="inv-inw-ref-red">{b[2]}</td>
+                <td className="inv-inw-ref-red">{b[3]}</td>
+                <td>{b[4] || ""}</td>
+                <td>{b[5]}</td>
                 <td>{b[6]}</td>
-                <td style={{ fontWeight: 700, color: "#dc2626" }}>₹ {b[12]}</td>
-                <td>
-                  <span className="inv-badge inv-badge-neutral">{b[17] || "N/A"}</span>
-                </td>
+                <td>{b[12]}</td>
+                <td>{b[17] || "N/A"}</td>
               </tr>
             ))}
             {inwardBills.length === 0 && (
@@ -1265,22 +1357,38 @@ const InwardPayment = () => {
   };
 
   const handleSave = () => {
+    const formattedPayDate = /^\d{4}-\d{2}-\d{2}$/.test(String(paymentDate || "").trim())
+      ? String(paymentDate).trim().split("-").reverse().join("-")
+      : String(paymentDate || "");
+
     const payload = {
-      _ID: id || 0,
-      _PayAmount: amount,
-      _PayDt: paymentDate,
-      _EMPCode: getUser()?.empCode || "",
-      _Vendor: vendor,
-      _BillType: billType,
-      _Description: description
+      _ID: String(id || 0),
+      _PayAmount: String(amount ?? 0),
+      _PayDt: formattedPayDate,
+      _EMPCode: String(getUser()?.empCode || ""),
+      _Vendor: String(vendor || ""),
+      _BillType: String(billType || ""),
+      _Description: String(description || "")
     };
     axios.post(`${API_BASE}Invoices/Save_InWard_Payment`, payload)
-      .then(res => {
-        alert("Payment Saved!");
+      .then(() => {
+        showToast("Payment Saved!", "success");
         clearForm();
         loadOutstandings();
       })
-      .catch(console.error);
+      .catch(err => {
+        console.error(err);
+        const respData = err?.response?.data;
+        const detail =
+          respData?.errors
+            ? JSON.stringify(respData.errors)
+            : respData?.title ||
+            respData?.message ||
+            (typeof respData === "string" ? respData : respData ? JSON.stringify(respData) : "") ||
+            err?.message ||
+            "";
+        showToast(detail ? `Failed to save payment: ${detail}` : "Failed to save payment.", "error");
+      });
   };
 
   useEffect(() => {
@@ -1296,11 +1404,12 @@ const InwardPayment = () => {
       axios.get(`${API_BASE}Invoices/Load_OutStandings?BillType=${billType}&Vendor=${vendor}`)
         .then(res => setOutstandings(res.data || [])).catch(console.error);
     } else {
-      Promise.all([
-        axios.get(`${API_BASE}Invoices/Load_OutStandings?BillType=Service&Vendor=${vendor || ""}`),
-        axios.get(`${API_BASE}Invoices/Load_OutStandings?BillType=Stationery&Vendor=${vendor || ""}`)
-      ]).then(([res1, res2]) => {
-        const combined = [...(res1.data || []), ...(res2.data || [])];
+      Promise.all(
+        billTypes.map(bt =>
+          axios.get(`${API_BASE}Invoices/Load_OutStandings?BillType=${bt}&Vendor=${vendor || ""}`)
+        )
+      ).then(responses => {
+        const combined = responses.flatMap(r => r.data || []);
         combined.sort((a: any, b: any) => {
           const idA = parseInt(a[0]) || 0;
           const idB = parseInt(b[0]) || 0;
@@ -1326,105 +1435,89 @@ const InwardPayment = () => {
   };
 
   return (
-    <div>
-      <div className="inv-card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "6px" }}>
-        <div>
-          <h3 className="inv-card-title">
-            <IonIcon icon={walletOutline} />
-            Inward Payment Settlement
-          </h3>
-          <span className="inv-card-subtitle">Record payment against outstanding dues</span>
+    <div className="inv-inw-entry-wrap">
+      {/* Form Row: Bill Type, Payment Date, Vendor, Amount, Description */}
+      <div className="inv-inw-pay-row">
+        <div className={`inv-inw-field ${billType ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Bill Type*</label>
+          <select className="inv-inw-control" value={billType} onChange={e => setBillType(e.target.value)}>
+            <option value="">Bill Type*</option>
+            {billTypes.map((b, i) => <option key={i} value={b}>{b}</option>)}
+          </select>
+          {billType && actualAmount !== null && (
+            <div className="inv-actual-amount-text">
+              Balance Due: ₹ {actualAmount.balance.toLocaleString('en-IN')}
+            </div>
+          )}
         </div>
-        {billType && actualAmount && (
-          <div className="inv-balance-breakdown-bar" title="Calculated from Total Inward Bills minus Total Payments Paid">
-            <span className="inv-breakdown-tag inv-tag-bills">
-              Total Inward Bills: <strong>₹ {actualAmount.totalBills.toLocaleString('en-IN')}</strong>
-            </span>
-            <span className="inv-breakdown-op">−</span>
-            <span className="inv-breakdown-tag inv-tag-paid">
-              Total Paid: <strong>₹ {actualAmount.totalPaid.toLocaleString('en-IN')}</strong>
-            </span>
-            <span className="inv-breakdown-op">=</span>
-            <span className="inv-breakdown-tag inv-tag-balance">
-              {billType} Balance Due: <strong>₹ {actualAmount.balance.toLocaleString('en-IN')}</strong>
-            </span>
-          </div>
-        )}
+
+        <div className={`inv-inw-field ${paymentDate ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Payment Date*</label>
+          <input
+            type={paymentDate ? "date" : "text"}
+            placeholder="Payment Date*"
+            onFocus={e => (e.currentTarget.type = "date")}
+            onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+            className="inv-inw-control"
+            value={paymentDate}
+            onChange={e => setPaymentDate(e.target.value)}
+          />
+          <div className="inv-inw-date-hint">MM/DD/YYYY</div>
+        </div>
+
+        <div className={`inv-inw-field ${vendor ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Vendor*</label>
+          <select className="inv-inw-control" value={vendor} onChange={e => setVendor(e.target.value)}>
+            <option value="">Vendor*</option>
+            {vendors.map((v, i) => <option key={i} value={v[0]}>{v[0]}</option>)}
+          </select>
+        </div>
+
+        <div className={`inv-inw-field ${amount ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Amount*</label>
+          <input
+            type="number"
+            placeholder="Amount*"
+            className="inv-inw-control"
+            value={amount || ""}
+            onChange={e => setAmount(Number(e.target.value))}
+          />
+        </div>
+
+        <div className={`inv-inw-field ${description ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Description*</label>
+          <input
+            type="text"
+            placeholder="Description*"
+            className="inv-inw-control"
+            value={description}
+            onChange={e => setDescription(e.target.value)}
+          />
+        </div>
       </div>
 
-      <IonRow>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Bill Type</FormLabel>
-            <select className="inv-select" value={billType} onChange={e => setBillType(e.target.value)}>
-              <option value="">Select Type</option>
-              {billTypes.map((b, i) => <option key={i} value={b}>{b}</option>)}
-            </select>
-            {billType && actualAmount !== null && (
-              <div className="inv-actual-amount-text" title="Total Inward Bills − Total Paid = Balance Due">
-                Balance Due: ₹ {actualAmount.balance.toLocaleString('en-IN')}
-              </div>
-            )}
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Payment Date</FormLabel>
-            <input type="date" className="inv-input" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} />
-            <div className="inv-date-hint">MM/DD/YYYY</div>
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Vendor</FormLabel>
-            <select className="inv-select" value={vendor} onChange={e => setVendor(e.target.value)}>
-              <option value="">Select Vendor</option>
-              {vendors.map((v, i) => <option key={i} value={v[0]}>{v[0]}</option>)}
-            </select>
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="2">
-          <div className="inv-form-group">
-            <FormLabel required>Amount</FormLabel>
-            <input type="number" placeholder="Amount" className="inv-input" value={amount || ""} onChange={e => setAmount(Number(e.target.value))} />
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Description</FormLabel>
-            <input type="text" placeholder="Payment description" className="inv-input" value={description} onChange={e => setDescription(e.target.value)} />
-          </div>
-        </IonCol>
-      </IonRow>
-
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", margin: "6px 0 8px" }}>
-        <button type="button" className="inv-btn inv-btn-danger-outline inv-btn-sm" onClick={clearForm}>
+      {/* Centered Save / Cancel Buttons */}
+      <div className="inv-inw-actions">
+        <button type="button" className="inv-inw-btn inv-inw-btn-save" onClick={handleSave}>
+          <IonIcon icon={downloadOutline} />
+          <span>{id > 0 ? "Update" : "Save"}</span>
+        </button>
+        <button type="button" className="inv-inw-btn inv-inw-btn-cancel" onClick={clearForm}>
           <IonIcon icon={closeOutline} />
           <span>Cancel</span>
         </button>
-        <button type="button" className="inv-btn inv-btn-primary inv-btn-sm" onClick={handleSave}>
-          <IonIcon icon={checkmarkCircleOutline} />
-          <span>Save Payment</span>
-        </button>
       </div>
 
-      <div className="inv-card-header" style={{ marginTop: "6px" }}>
-        <h3 className="inv-card-title">
-          <IonIcon icon={listOutline} />
-          Outstanding Balances
-        </h3>
-        <span className="inv-card-subtitle">{outstandings.length} records (Click row to auto-fill)</span>
-      </div>
-
-      <div className="inv-table-wrapper inv-scrollable" style={{ height: "calc(100vh - 280px)", maxHeight: "calc(100vh - 280px)", overflowY: "auto" }}>
-        <table className="inv-table">
+      {/* Outstandings Table */}
+      <div className="inv-inw-table-wrap inv-scrollable">
+        <table className="inv-inw-table">
           <thead>
             <tr>
               <th>Bill Type</th>
               <th>Prev Amount</th>
               <th>Amount</th>
-              <th>Paid Date</th>
-              <th>Due Amount</th>
+              <th>PaidDt</th>
+              <th>Due Amt</th>
               <th>Vendor</th>
               <th>Descriptions</th>
             </tr>
@@ -1432,12 +1525,12 @@ const InwardPayment = () => {
           <tbody>
             {outstandings.map((o, i) => (
               <tr key={i} onClick={() => handleRowClick(o)} className="clickable-row" title="Click to pay this bill">
-                <td className="inv-badge-ref">{o[1]}</td>
-                <td style={{ color: "#000000", fontWeight: 600 }}>₹ {o[2]}</td>
-                <td style={{ color: "#000000", fontWeight: 600 }}>₹ {o[3]}</td>
-                <td>{o[4] ? String(o[4]).split('T')[0] : ""}</td>
-                <td style={{ fontWeight: 800, color: "#dc2626" }}>₹ {o[5]}</td>
-                <td style={{ fontWeight: 600 }}>{o[8]}</td>
+                <td className="inv-inw-ref-red">{o[1]}</td>
+                <td>{o[2]}</td>
+                <td>{o[3]}</td>
+                <td>{o[4] || ""}</td>
+                <td>{o[5]}</td>
+                <td>{o[8]}</td>
                 <td>{o[9]}</td>
               </tr>
             ))}
@@ -1462,30 +1555,69 @@ const OutwardTab = () => {
   const [subTab, setSubTab] = useState("entry");
 
   return (
-    <div>
-      <div className="inv-subtabs-container">
+    <div className="inv-inw-shell">
+      <div className="inv-flat-subtabs">
         <button
-          className={`inv-subtab-btn ${subTab === "entry" ? "active" : ""}`}
+          type="button"
+          className={`inv-flat-subtab ${subTab === "entry" ? "active" : ""}`}
           onClick={() => setSubTab("entry")}
         >
-          <IonIcon icon={createOutline} className="inv-subtab-icon" />
-          <span>Outward Entry</span>
+          Outward Entry
         </button>
         <button
-          className={`inv-subtab-btn ${subTab === "abstract" ? "active" : ""}`}
+          type="button"
+          className={`inv-flat-subtab ${subTab === "abstract" ? "active" : ""}`}
           onClick={() => setSubTab("abstract")}
         >
-          <IonIcon icon={receiptOutline} className="inv-subtab-icon" />
-          <span>Outward Abstract</span>
+          Outward Abstract
         </button>
       </div>
 
-      <div>
+      <div className="inv-inw-body">
         {subTab === "entry" && <OutwardEntry />}
         {subTab === "abstract" && <OutwardAbstract />}
       </div>
     </div>
   );
+};
+
+const createEmptyOutwardRow = () => ({
+  sno: "",
+  description: "",
+  isSideHeading: false,
+  isSubBill: false,
+  noS: "",
+  perCand: "",
+  amount: ""
+});
+
+const createInitialOutwardRows = (count = 16) =>
+  Array.from({ length: count }, () => createEmptyOutwardRow());
+
+const WORK_HISTORY_KEY = "inv_out_work_history";
+const REF_HISTORY_KEY = "inv_out_ref_history";
+
+const readOutwardHistory = (key: string): string[] => {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === "string" && v.trim() !== "") : [];
+  } catch {
+    return [];
+  }
+};
+
+const pushOutwardHistory = (key: string, value: string): string[] => {
+  const trimmed = String(value || "").trim();
+  const existing = readOutwardHistory(key);
+  if (!trimmed) return existing;
+  const next = [trimmed, ...existing.filter((item) => item !== trimmed)].slice(0, 100);
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
 };
 
 const OutwardEntry = () => {
@@ -1505,9 +1637,7 @@ const OutwardEntry = () => {
   const [sgstAmount, setSgstAmount] = useState<number>(0);
   const [grandTotal, setGrandTotal] = useState<number>(0);
 
-  const [items, setItems] = useState<any[]>([
-    { sno: "", description: "", isSideHeading: false, isSubBill: false, noS: "", perCand: "", amount: "" }
-  ]);
+  const [items, setItems] = useState<any[]>(() => createInitialOutwardRows(16));
 
   const [clients, setClients] = useState<any[]>([]);
   const [finYrs, setFinYrs] = useState<any[]>([]);
@@ -1516,6 +1646,23 @@ const OutwardEntry = () => {
   const [showPopup, setShowPopup] = useState(false);
   const [selectedInvoiceNo, setSelectedInvoiceNo] = useState("");
   const [selectedRowData, setSelectedRowData] = useState<any>(null);
+  const [workHistory, setWorkHistory] = useState<string[]>(() => readOutwardHistory(WORK_HISTORY_KEY));
+  const [refHistory, setRefHistory] = useState<string[]>(() => readOutwardHistory(REF_HISTORY_KEY));
+
+  const workOptions = Array.from(
+    new Set([
+      ...invoiceData.map((r: any) => String(r?.[3] || "").trim()).filter(Boolean),
+      ...workHistory
+    ])
+  );
+  const refOptions = Array.from(
+    new Set([
+      ...invoiceData
+        .map((r: any) => String(r?.[4] || r?.[5] || "").trim())
+        .filter((v: string) => v && v !== "true" && v !== "false"),
+      ...refHistory
+    ])
+  );
 
   const invoiceTypes = ["PER CANDIDATE", "PER ENTRY", "SOFTWARE", "STATIONARY", "TRANSPORT"];
 
@@ -1551,21 +1698,21 @@ const OutwardEntry = () => {
 
   useEffect(() => {
     const total = items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-    setTotalAmount(total);
+    setTotalAmount(roundCurrency(total));
   }, [items]);
 
   useEffect(() => {
     const cgstVal = (totalAmount * (Number(cgstP) || 0)) / 100;
-    setCgstAmount(cgstVal);
+    setCgstAmount(roundCurrency(cgstVal));
   }, [totalAmount, cgstP]);
 
   useEffect(() => {
     const sgstVal = (totalAmount * (Number(sgstP) || 0)) / 100;
-    setSgstAmount(sgstVal);
+    setSgstAmount(roundCurrency(sgstVal));
   }, [totalAmount, sgstP]);
 
   useEffect(() => {
-    setGrandTotal(totalAmount + cgstAmount + sgstAmount);
+    setGrandTotal(roundCurrency(totalAmount + cgstAmount + sgstAmount));
   }, [totalAmount, cgstAmount, sgstAmount]);
 
   const handleClientChange = (selected: string) => {
@@ -1589,7 +1736,7 @@ const OutwardEntry = () => {
     setShowPopup(true);
   };
 
-  const handleLoadInvoiceDetails = () => {
+  const loadSelectedInvoice = (asNewInvoice: boolean) => {
     setShowPopup(false);
     if (!selectedInvoiceNo || !selectedRowData) return;
 
@@ -1598,30 +1745,43 @@ const OutwardEntry = () => {
     const rowClient = selectedRowData[2] || client;
     const rowWorkType = selectedRowData[3] || invoiceWork;
 
+    if (asNewInvoice) {
+      setInvoiceDate("");
+      if (finYr) {
+        axios.get(`${API_BASE}Invoices/Load_InvoiceNumber?FinYr=${finYr}`)
+          .then(res => {
+            if (res.data && res.data.length > 0) setInvoiceNo(res.data[0][0] || res.data[0]);
+          })
+          .catch(console.error);
+      }
+    }
+
     axios.get(`${API_BASE}Invoices/Load_OldInvoiceData?ViewType=EDIT&invoiceType=${invoiceType}&client=${rowClient}&workType=${encodeURIComponent(rowWorkType)}&FinYr=${finYr}&invoiceNO=${rowInvoiceNo}`)
       .then(res => {
         if (res.data && res.data.length > 0) {
           const firstRow = res.data[0];
 
-          setInvoiceNo(rowInvoiceNo);
-          if (firstRow[18]) {
-            setInvoiceDate(formatDateForInput(firstRow[18]));
-          } else if (firstRow[25]) {
-            setInvoiceDate(formatDateForInput(firstRow[25]));
-          } else if (rowInvoiceDate) {
-            setInvoiceDate(formatDateForInput(rowInvoiceDate));
+          if (!asNewInvoice) {
+            setInvoiceNo(rowInvoiceNo);
+            if (firstRow[18]) {
+              setInvoiceDate(formatDateForInput(firstRow[18]));
+            } else if (firstRow[25]) {
+              setInvoiceDate(formatDateForInput(firstRow[25]));
+            } else if (rowInvoiceDate) {
+              setInvoiceDate(formatDateForInput(rowInvoiceDate));
+            }
           }
 
-          if (firstRow[4]) {
-            setInvoiceWork(firstRow[4]);
-          } else {
-            setInvoiceWork(rowWorkType);
-          }
+          const loadedWork = firstRow[4] || rowWorkType || "";
+          setInvoiceWork(loadedWork);
+          if (loadedWork) setWorkHistory(pushOutwardHistory(WORK_HISTORY_KEY, loadedWork));
 
-          if (firstRow[24]) {
-            setRefNo(firstRow[24]);
-          } else if (firstRow[23] && firstRow[23] !== "true" && firstRow[23] !== "false") {
-            setRefNo(firstRow[23]);
+          const loadedRef =
+            firstRow[24] ||
+            (firstRow[23] && firstRow[23] !== "true" && firstRow[23] !== "false" ? firstRow[23] : "");
+          if (loadedRef) {
+            setRefNo(loadedRef);
+            setRefHistory(pushOutwardHistory(REF_HISTORY_KEY, loadedRef));
           }
 
           if (firstRow[21]) {
@@ -1630,14 +1790,14 @@ const OutwardEntry = () => {
             setToAddress(firstRow[19]);
           }
 
-          if (firstRow[12] !== undefined && firstRow[12] !== null) setTotalAmount(Number(firstRow[12]) || 0);
+          if (firstRow[12] !== undefined && firstRow[12] !== null) setTotalAmount(roundCurrency(Number(firstRow[12]) || 0));
           if (firstRow[13] !== undefined && firstRow[13] !== null) setCgstP(Number(firstRow[13]) || 0);
-          if (firstRow[14] !== undefined && firstRow[14] !== null) setCgstAmount(Number(firstRow[14]) || 0);
+          if (firstRow[14] !== undefined && firstRow[14] !== null) setCgstAmount(roundCurrency(Number(firstRow[14]) || 0));
           if (firstRow[15] !== undefined && firstRow[15] !== null) setSgstP(Number(firstRow[15]) || 0);
-          if (firstRow[16] !== undefined && firstRow[16] !== null) setSgstAmount(Number(firstRow[16]) || 0);
-          if (firstRow[17] !== undefined && firstRow[17] !== null) setGrandTotal(Number(firstRow[17]) || 0);
+          if (firstRow[16] !== undefined && firstRow[16] !== null) setSgstAmount(roundCurrency(Number(firstRow[16]) || 0));
+          if (firstRow[17] !== undefined && firstRow[17] !== null) setGrandTotal(roundCurrency(Number(firstRow[17]) || 0));
 
-          const validRows = res.data.filter((r: any) => (r[7] && String(r[7]).trim() !== "") || r[9] || r[10] || r[11] || r[6]);
+          const validRows = dedupeInvoiceRows(res.data);
           const rowsToMap = validRows.length > 0 ? validRows : res.data.slice(0, 1);
           const loadedItems = rowsToMap.map((row: any) => ({
             sno: row[6] || "",
@@ -1648,23 +1808,19 @@ const OutwardEntry = () => {
             perCand: row[10] || "",
             amount: row[11] || ""
           }));
-          setItems(loadedItems.length > 0 ? loadedItems : [{ sno: "", description: "", isSideHeading: false, isSubBill: false, noS: "", perCand: "", amount: "" }]);
+          const paddedItems = [...loadedItems];
+          while (paddedItems.length < 16) {
+            paddedItems.push(createEmptyOutwardRow());
+          }
+          setItems(paddedItems);
         }
       })
       .catch(console.error);
   };
 
-  const handleGenerateNewInvoice = () => {
-    setShowPopup(false);
-    clearForm();
-    if (finYr) {
-      axios.get(`${API_BASE}Invoices/Load_InvoiceNumber?FinYr=${finYr}`)
-        .then(res => {
-          if (res.data && res.data.length > 0) setInvoiceNo(res.data[0][0] || res.data[0]);
-        })
-        .catch(console.error);
-    }
-  };
+  const handleLoadInvoiceDetails = () => loadSelectedInvoice(false);
+
+  const handleGenerateNewInvoice = () => loadSelectedInvoice(true);
 
   const handleItemChange = (index: number, field: string, value: any) => {
     const updated = [...items];
@@ -1674,7 +1830,7 @@ const OutwardEntry = () => {
       const nosVal = Number(field === "noS" ? value : updated[index].noS) || 0;
       const rateVal = Number(field === "perCand" ? value : updated[index].perCand) || 0;
       if (nosVal || rateVal) {
-        updated[index].amount = nosVal * rateVal;
+        updated[index].amount = roundCurrency(nosVal * rateVal);
       }
     }
     setItems(updated);
@@ -1707,54 +1863,94 @@ const OutwardEntry = () => {
     setItems(updated);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!client || !finYr || !invoiceNo || !invoiceType) {
-      alert("Please fill in all required fields marked with *");
+      showToast("Please fill in all required fields marked with *", "warning");
       return;
     }
 
-    const promises = items.map((item, idx) => {
-      const payload = {
-        _InvoiceType: invoiceType,
-        _InvoiceNo: invoiceNo,
-        _Client: client,
-        _WorkType: invoiceWork,
-        _InvoiceDt: invoiceDate,
-        _Sno: item.sno,
-        _Description: item.description,
-        _IsSideHeading: item.isSideHeading ? "1" : "0",
-        _No_S: item.noS || "0",
-        _PerCandidatein_RS: item.perCand || "0",
-        _Amount: item.amount || "0",
-        _TotalAmount: totalAmount,
-        _CGST_P: cgstP,
-        _CGST_Amount: cgstAmount,
-        _SGST_P: sgstP,
-        _SGST_Amount: sgstAmount,
-        _GrandTotal: grandTotal,
-        _UserId: getUser()?.userId || "",
-        _ToAddres: toAddress,
-        _SavingMode: idx === 0 ? "SAVE" : "DETAIL",
-        _Ident: "0",
-        _FinYear: finYr,
-        _RefNo: refNo,
-        _SupInwardBills: ""
-      };
-      return axios.post(`${API_BASE}Invoices/Save_InvoiceData`, payload);
-    });
+    const filledRows = items.filter(
+      it => it.sno || it.description || it.noS || it.perCand || it.amount
+    );
+    const rowsToSave = filledRows.length > 0 ? filledRows : [items[0]];
 
-    Promise.all(promises)
-      .then(() => {
-        alert("Invoice saved successfully!");
-        if (finYr && client && invoiceType) {
-          axios.get(`${API_BASE}Invoices/Load_InvoiceData?FinYr=${finYr}&invoiceType=${invoiceType}&client=${client}`)
-            .then(res => setInvoiceData(res.data)).catch(console.error);
-        }
-      })
-      .catch(err => {
-        console.error(err);
-        alert("Failed to save invoice.");
-      });
+    const formattedInvoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(String(invoiceDate || "").trim())
+      ? String(invoiceDate).trim().split("-").reverse().join("-")
+      : String(invoiceDate || "");
+
+    try {
+      for (let idx = 0; idx < rowsToSave.length; idx++) {
+        const item = rowsToSave[idx];
+        const payload = {
+          _InvoiceType: String(invoiceType || ""),
+          _InvoiceNo: String(invoiceNo || ""),
+          _Client: String(client || ""),
+          _WorkType: String(invoiceWork || ""),
+          _InvoiceDt: formattedInvoiceDate,
+          _Sno: String(item.sno || ""),
+          _Description: String(item.description || ""),
+          _IsSideHeading: item.isSideHeading ? "1" : "0",
+          _No_S: String(item.noS || "0"),
+          _PerCandidatein_RS: String(item.perCand || "0"),
+          _Amount: String(item.amount || "0"),
+          _TotalAmount: String(totalAmount ?? 0),
+          _CGST_P: String(cgstP ?? 0),
+          _CGST_Amount: String(cgstAmount ?? 0),
+          _SGST_P: String(sgstP ?? 0),
+          _SGST_Amount: String(sgstAmount ?? 0),
+          _GrandTotal: String(grandTotal ?? 0),
+          _UserId: String(getUser()?.userId || ""),
+          _ToAddres: String(toAddress || ""),
+          _SavingMode: idx === 0 ? "SAVE" : "DETAIL",
+          _Ident: "0",
+          _FinYear: String(finYr || ""),
+          _RefNo: String(refNo || ""),
+          _SupInwardBills: ""
+        };
+        await axios.post(`${API_BASE}Invoices/Save_InvoiceData`, payload);
+      }
+
+      if (invoiceWork) setWorkHistory(pushOutwardHistory(WORK_HISTORY_KEY, invoiceWork));
+      if (refNo) setRefHistory(pushOutwardHistory(REF_HISTORY_KEY, refNo));
+      showToast("Invoice saved successfully!", "success");
+      if (finYr && client && invoiceType) {
+        axios.get(`${API_BASE}Invoices/Load_InvoiceData?FinYr=${finYr}&invoiceType=${invoiceType}&client=${client}`)
+          .then(res => setInvoiceData(res.data)).catch(console.error);
+      }
+    } catch (err: any) {
+      console.error(err);
+      const respData = err?.response?.data;
+      const detail =
+        respData?.errors
+          ? JSON.stringify(respData.errors)
+          : respData?.title ||
+          respData?.message ||
+          (typeof respData === "string" ? respData : respData ? JSON.stringify(respData) : "") ||
+          err?.message ||
+          "";
+      showToast(detail ? `Failed to save invoice: ${detail}` : "Failed to save invoice.", "error");
+    }
+  };
+
+  const handleInvoiceTypeChange = (nextType: string) => {
+    setInvoiceType(nextType);
+    setInvoiceWork("");
+    setRefNo("");
+    setInvoiceDate("");
+    setTotalAmount(0);
+    setCgstP(0);
+    setCgstAmount(0);
+    setSgstP(0);
+    setSgstAmount(0);
+    setGrandTotal(0);
+    setItems(createInitialOutwardRows(16));
+    if (finYr) {
+      axios.get(`${API_BASE}Invoices/Load_InvoiceNumber?FinYr=${finYr}`)
+        .then(res => {
+          if (res.data && res.data.length > 0) setInvoiceNo(res.data[0][0] || res.data[0]);
+        })
+        .catch(console.error);
+    }
   };
 
   const clearForm = () => {
@@ -1771,7 +1967,7 @@ const OutwardEntry = () => {
     setSgstP(0);
     setSgstAmount(0);
     setGrandTotal(0);
-    setItems([{ sno: "", description: "", isSideHeading: false, isSubBill: false, noS: "", perCand: "", amount: "" }]);
+    setItems(createInitialOutwardRows(16));
   };
 
   const handleDownloadInvoice = (row: any) => {
@@ -1786,144 +1982,148 @@ const OutwardEntry = () => {
       })
       .catch(err => {
         console.error("Failed to generate invoice PDF", err);
-        alert("Failed to generate invoice PDF.");
+        showToast("Failed to generate invoice PDF.", "error");
       });
   };
 
   return (
-    <div>
-      <div className="inv-card-header">
-        <h3 className="inv-card-title">
-          <IonIcon icon={createOutline} />
-          Outward Invoice Generator
-        </h3>
-        <span className="inv-card-subtitle">Generate client invoice &amp; line items</span>
-      </div>
-
-      <IonRow style={{ alignItems: "stretch" }}>
-        {/* Left pane: Client & Address */}
-        <IonCol size="12" sizeMd="4" style={{ display: "flex", flexDirection: "column" }}>
-          <div className="inv-form-group">
-            <FormLabel required>Client</FormLabel>
-            <select className="inv-select" value={client} onChange={e => handleClientChange(e.target.value)}>
-              <option value="">Select Client</option>
+    <div className="inv-out-entry-wrap">
+      {/* Top Form Area */}
+      <div className="inv-out-top-grid">
+        {/* Left: Client & To, Address */}
+        <div className="inv-out-left-pane">
+          <div className={`inv-inw-field ${client ? "has-val" : ""}`}>
+            <label className="inv-inw-floating-label">Client*</label>
+            <select className="inv-inw-control" value={client} onChange={e => handleClientChange(e.target.value)}>
+              <option value="">Client*</option>
               {clients.map((c, i) => <option key={i} value={c[0]}>{c[0]}</option>)}
             </select>
           </div>
-          <div className="inv-form-group" style={{ marginTop: "4px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <FormLabel>To Address</FormLabel>
+          <div className={`inv-inw-field ${toAddress ? "has-val" : ""}`} style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+            <label className="inv-inw-floating-label">To,</label>
             <textarea
-              className="inv-textarea"
-              style={{ flex: 1, width: "100%", minHeight: "80px", resize: "none", boxSizing: "border-box" }}
-              placeholder="Recipient address..."
+              className="inv-out-textarea"
+              placeholder="To,"
               value={toAddress}
               onChange={e => setToAddress(e.target.value)}
             />
           </div>
-        </IonCol>
+        </div>
 
-        {/* Right pane: Invoice Details */}
-        <IonCol size="12" sizeMd="8" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
-          <IonRow>
-            <IonCol size="6" sizeMd="3">
-              <div className="inv-form-group">
-                <FormLabel required>Financial Year</FormLabel>
-                <select className="inv-select" value={finYr} onChange={e => setFinYr(e.target.value)}>
-                  <option value="">Select Year</option>
-                  {finYrs.map((y, i) => <option key={i} value={y}>{y}</option>)}
-                </select>
-              </div>
-            </IonCol>
-            <IonCol size="6" sizeMd="3">
-              <div className="inv-form-group">
-                <FormLabel required>Invoice No</FormLabel>
-                <input type="text" placeholder="Invoice No" className="inv-input" value={invoiceNo} onChange={e => setInvoiceNo(e.target.value)} />
-              </div>
-            </IonCol>
-            <IonCol size="6" sizeMd="3">
-              <div className="inv-form-group">
-                <FormLabel required>Invoice Date</FormLabel>
-                <input type="date" className="inv-input" value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} />
-                <div className="inv-date-hint">MM/DD/YYYY</div>
-              </div>
-            </IonCol>
-            <IonCol size="6" sizeMd="3">
-              <div className="inv-form-group">
-                <FormLabel required>Invoice Type</FormLabel>
-                <select className="inv-select" value={invoiceType} onChange={e => setInvoiceType(e.target.value)}>
-                  <option value="">Select</option>
-                  {invoiceTypes.map((t, i) => <option key={i} value={t}>{t}</option>)}
-                </select>
-              </div>
-            </IonCol>
-          </IonRow>
+        {/* Right: 3 Rows */}
+        <div className="inv-out-right-pane">
+          <div className="inv-out-row1">
+            <div className={`inv-inw-field ${finYr ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Financial Year*</label>
+              <select className="inv-inw-control" value={finYr} onChange={e => setFinYr(e.target.value)}>
+                <option value="">Financial Year*</option>
+                {finYrs.map((y, i) => <option key={i} value={y}>{y}</option>)}
+              </select>
+            </div>
+            <div className={`inv-inw-field ${invoiceNo ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Invoice No*</label>
+              <input
+                type="text"
+                placeholder="Invoice No*"
+                className="inv-inw-control"
+                value={invoiceNo}
+                onChange={e => setInvoiceNo(e.target.value)}
+              />
+            </div>
+            <div className={`inv-inw-field ${invoiceDate ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Invoice Date*</label>
+              <input
+                type={invoiceDate ? "date" : "text"}
+                placeholder="Invoice Date*"
+                onFocus={e => (e.currentTarget.type = "date")}
+                onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+                className="inv-inw-control"
+                value={invoiceDate}
+                onChange={e => setInvoiceDate(e.target.value)}
+              />
+              <div className="inv-inw-date-hint">MM/DD/YYYY</div>
+            </div>
+            <div className={`inv-inw-field ${invoiceType ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Invoice Type*</label>
+              <select className="inv-inw-control" value={invoiceType} onChange={e => handleInvoiceTypeChange(e.target.value)}>
+                <option value="">Invoice Type*</option>
+                {invoiceTypes.map((t, i) => <option key={i} value={t}>{t}</option>)}
+              </select>
+            </div>
+          </div>
 
-          <IonRow style={{ marginTop: "4px" }}>
-            <IonCol size="12" sizeMd="9">
-              <div className="inv-form-group">
-                <FormLabel>Invoice Work</FormLabel>
-                <input type="text" placeholder="Invoice work description..." className="inv-input" value={invoiceWork} onChange={e => setInvoiceWork(e.target.value)} />
-              </div>
-            </IonCol>
-            <IonCol size="12" sizeMd="3">
-              <div className="inv-form-group">
-                <label className="inv-form-label" style={{ visibility: "hidden" }}>Action</label>
-                <button type="button" className="inv-btn inv-btn-primary" style={{ width: "100%" }} onClick={handleSave}>
-                  <IonIcon icon={checkmarkCircleOutline} />
-                  <span>Save Invoice</span>
-                </button>
-              </div>
-            </IonCol>
-          </IonRow>
+          <div className="inv-out-row2">
+            <div className={`inv-inw-field ${invoiceWork ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Invoice Work*</label>
+              <input
+                type="text"
+                name="invoiceWork"
+                list="invoiceWorkList"
+                autoComplete="on"
+                placeholder="Invoice Work*"
+                className="inv-inw-control"
+                value={invoiceWork}
+                onChange={e => setInvoiceWork(e.target.value)}
+              />
+              <datalist id="invoiceWorkList">
+                {workOptions.map((w, idx) => (
+                  <option key={idx} value={w} />
+                ))}
+              </datalist>
+            </div>
+            <button type="button" className="inv-inw-btn inv-inw-btn-save inv-out-side-btn" onClick={handleSave}>
+              <IonIcon icon={downloadOutline} />
+              <span>Save</span>
+            </button>
+          </div>
 
-          <IonRow style={{ marginTop: "4px" }}>
-            <IonCol size="12" sizeMd="9">
-              <div className="inv-form-group">
-                <FormLabel>Reference No.</FormLabel>
-                <input type="text" placeholder="Reference Number" className="inv-input" value={refNo} onChange={e => setRefNo(e.target.value)} />
-              </div>
-            </IonCol>
-            <IonCol size="12" sizeMd="3">
-              <div className="inv-form-group">
-                <label className="inv-form-label" style={{ visibility: "hidden" }}>Cancel</label>
-                <button type="button" className="inv-btn inv-btn-danger-outline" style={{ width: "100%" }} onClick={clearForm}>
-                  <IonIcon icon={closeOutline} />
-                  <span>Clear</span>
-                </button>
-              </div>
-            </IonCol>
-          </IonRow>
-        </IonCol>
-      </IonRow>
-
-      {/* History table */}
-      <div className="inv-card-header" style={{ marginTop: "16px" }}>
-        <h4 className="inv-card-title" style={{ fontSize: "15px" }}>
-          <IonIcon icon={listOutline} />
-          Existing Invoices for Client ({invoiceData.length})
-        </h4>
-        <span className="inv-card-subtitle">Click row to inspect or load</span>
+          <div className="inv-out-row3">
+            <div className={`inv-inw-field ${refNo ? "has-val" : ""}`}>
+              <label className="inv-inw-floating-label">Reference No.*</label>
+              <input
+                type="text"
+                name="refNo"
+                list="refNoList"
+                autoComplete="on"
+                placeholder="Reference No.*"
+                className="inv-inw-control"
+                value={refNo}
+                onChange={e => setRefNo(e.target.value)}
+              />
+              <datalist id="refNoList">
+                {refOptions.map((r, idx) => (
+                  <option key={idx} value={r} />
+                ))}
+              </datalist>
+            </div>
+            <button type="button" className="inv-inw-btn inv-inw-btn-cancel inv-out-side-btn" onClick={clearForm}>
+              <IonIcon icon={closeOutline} />
+              <span>Cancel</span>
+            </button>
+          </div>
+        </div>
       </div>
 
-      <div className="inv-table-wrapper" style={{ maxHeight: "160px" }}>
-        <table className="inv-table">
+      {/* Existing Invoices History Table */}
+      <div className="inv-out-history-wrap inv-scrollable">
+        <table className="inv-out-history-table">
           <thead>
             <tr>
               <th>Invoice No.</th>
               <th>Invoice Dt</th>
               <th>Client</th>
               <th>WorkType</th>
-              <th style={{ width: "45px", textAlign: "center" }}></th>
+              <th style={{ width: "44px" }}></th>
             </tr>
           </thead>
           <tbody>
             {invoiceData.map((id, i) => (
               <tr key={i} onClick={() => handleRowClick(id)} className="clickable-row">
-                <td className="inv-ref-red" style={{ color: "#ff0000", fontWeight: 700 }}>{id[0]}</td>
-                <td>{id[1] ? id[1].split('T')[0] : ""}</td>
-                <td style={{ fontWeight: 600 }}>{id[2]}</td>
+                <td className="inv-inw-ref-red">{id[0]}</td>
+                <td>{id[1] ? String(id[1]).split('T')[0] : ""}</td>
+                <td>{id[2]}</td>
                 <td>{id[3]}</td>
-                <td style={{ textAlign: "center", width: "45px" }} onClick={(e) => e.stopPropagation()}>
+                <td style={{ textAlign: "center" }} onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     className="inv-action-download-btn"
@@ -1935,162 +2135,153 @@ const OutwardEntry = () => {
                 </td>
               </tr>
             ))}
-            {invoiceData.length === 0 && (
-              <tr>
-                <td colSpan={5} style={{ textAlign: "center", color: "#94a3b8", padding: "18px" }}>
-                  No existing invoices found for the selected client and type
-                </td>
-              </tr>
-            )}
           </tbody>
         </table>
       </div>
 
-      {/* Summary Calculation Stat Boxes */}
-      <div className="inv-summary-grid">
-        <div className="inv-stat-box">
-          <label>Total Amount</label>
-          <div className="inv-stat-val" style={{ color: "#dc2626" }}>₹ {totalAmount.toLocaleString("en-IN")}</div>
+      {/* Bottom Blue-Grey Panel: Summary Boxes + 16 Line Item Rows */}
+      <div className="inv-out-bottom-panel">
+        <div className="inv-out-summary-row">
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">Total Amount*</label>
+            <div className="inv-out-stat-box inv-out-stat-readonly" style={{ color: "#15803d" }}>
+              {totalAmount}
+            </div>
+          </div>
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">CGST(%)*</label>
+            <input
+              type="number"
+              className="inv-out-stat-box inv-out-stat-input"
+              value={cgstP}
+              onChange={e => setCgstP(Number(e.target.value))}
+            />
+          </div>
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">CGST*</label>
+            <div className="inv-out-stat-box inv-out-stat-readonly" style={{ color: "#0000ff" }}>
+              {cgstAmount}
+            </div>
+          </div>
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">SGST(%)*</label>
+            <input
+              type="number"
+              className="inv-out-stat-box inv-out-stat-input"
+              value={sgstP}
+              onChange={e => setSgstP(Number(e.target.value))}
+            />
+          </div>
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">SGST*</label>
+            <div className="inv-out-stat-box inv-out-stat-readonly" style={{ color: "#0000ff" }}>
+              {sgstAmount}
+            </div>
+          </div>
+          <div className="inv-out-stat-field">
+            <label className="inv-out-stat-label">Grand Total*</label>
+            <div className="inv-out-stat-box inv-out-stat-readonly" style={{ color: "#dc2626", fontWeight: 700 }}>
+              {grandTotal}
+            </div>
+          </div>
         </div>
-        <div className="inv-stat-box">
-          <label>CGST (%)</label>
-          <input
-            type="number"
-            className="inv-input"
-            style={{ padding: "4px 8px", fontSize: "14px", height: "30px" }}
-            value={cgstP}
-            onChange={e => setCgstP(Number(e.target.value))}
-          />
-        </div>
-        <div className="inv-stat-box">
-          <label>CGST Amount</label>
-          <div className="inv-stat-val" style={{ color: "#2563eb" }}>₹ {cgstAmount.toLocaleString("en-IN")}</div>
-        </div>
-        <div className="inv-stat-box">
-          <label>SGST (%)</label>
-          <input
-            type="number"
-            className="inv-input"
-            style={{ padding: "4px 8px", fontSize: "14px", height: "30px" }}
-            value={sgstP}
-            onChange={e => setSgstP(Number(e.target.value))}
-          />
-        </div>
-        <div className="inv-stat-box">
-          <label>SGST Amount</label>
-          <div className="inv-stat-val" style={{ color: "#2563eb" }}>₹ {sgstAmount.toLocaleString("en-IN")}</div>
-        </div>
-        <div className="inv-stat-box grand-total-box">
-          <label>Grand Total</label>
-          <div className="inv-stat-val">₹ {grandTotal.toLocaleString("en-IN")}</div>
-        </div>
-      </div>
 
-      {/* Dynamic Line Items Table */}
-      <div className="inv-table-wrapper" style={{ margin: "16px 0" }}>
-        <table className="inv-items-table">
-          <thead>
-            <tr>
-              <th style={{ width: "95px" }}>S.NO</th>
-              <th>DESCRIPTION OF THE WORK</th>
-              <th style={{ width: "85px" }}>SH / SB</th>
-              <th style={{ width: "105px" }}>NO'S</th>
-              <th style={{ width: "115px" }}>PER CAND.</th>
-              <th style={{ width: "135px" }}>AMOUNT</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((item, index) => (
-              <tr key={index}>
-                <td style={{ textAlign: "center" }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: "4px" }}>
-                    <div className="inv-reorder-btn-box">
-                      <div className="inv-reorder-arrow" onClick={() => moveRowUp(index)} title="Move Up">▲</div>
-                      <div className="inv-reorder-arrow" onClick={() => moveRowDown(index)} title="Move Down">▼</div>
-                    </div>
-                    <input
-                      type="text"
-                      style={{
-                        width: '38px',
-                        height: '26px',
-                        textAlign: 'center',
-                        fontWeight: 700,
-                        fontSize: '12.5px',
-                        border: '1px solid #cbd5e1',
-                        borderRadius: '4px',
-                        background: '#ffffff',
-                        padding: '2px'
-                      }}
-                      value={item.sno}
-                      onChange={e => handleItemChange(index, "sno", e.target.value)}
-                    />
-                  </div>
-                </td>
-                <td>
-                  <input
-                    type="text"
-                    placeholder="Work description..."
-                    value={item.description}
-                    onChange={e => handleItemChange(index, "description", e.target.value)}
-                  />
-                </td>
-                <td style={{ textAlign: "center" }}>
-                  <input
-                    type="checkbox"
-                    style={{ marginRight: "8px", cursor: "pointer", transform: "scale(1.15)" }}
-                    title="Side Heading"
-                    checked={item.isSideHeading}
-                    onChange={e => handleItemChange(index, "isSideHeading", e.target.checked)}
-                  />
-                  <input
-                    type="checkbox"
-                    style={{ cursor: "pointer", transform: "scale(1.15)" }}
-                    title="Sub Bill"
-                    checked={item.isSubBill}
-                    onChange={e => handleItemChange(index, "isSubBill", e.target.checked)}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="number"
-                    style={{ textAlign: "center" }}
-                    placeholder="0"
-                    value={item.noS}
-                    onChange={e => handleItemChange(index, "noS", e.target.value)}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="number"
-                    style={{ textAlign: "center" }}
-                    placeholder="0"
-                    value={item.perCand}
-                    onChange={e => handleItemChange(index, "perCand", e.target.value)}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="number"
-                    style={{ textAlign: "right", fontWeight: 800, color: "#dc2626" }}
-                    readOnly
-                    value={item.amount}
-                  />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "12px" }}>
-        <button type="button" className="inv-btn inv-btn-outline inv-btn-sm" onClick={addRow}>
-          <IonIcon icon={addOutline} />
-          <span>Add Line Item</span>
-        </button>
-        <button type="button" className="inv-btn inv-btn-danger-outline inv-btn-sm" onClick={() => removeRow(items.length - 1)}>
-          <IonIcon icon={trashOutline} />
-          <span>Delete Last Row</span>
-        </button>
+        {/* 16 Fixed Line Item Boxes */}
+        <div className="inv-out-items-wrap">
+          {(() => {
+            const isDirectAmountType = invoiceType === "SOFTWARE" || invoiceType === "TRANSPORT";
+            return (
+              <table className="inv-out-items-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: "62px" }}>S.NO</th>
+                    <th>DESCRIPTION OF THE WORK</th>
+                    <th style={{ width: "48px" }}>SHSB</th>
+                    {!isDirectAmountType && <th style={{ width: "86px" }}>NO'S</th>}
+                    {!isDirectAmountType && <th style={{ width: "90px" }}>PER CAND.</th>}
+                    <th style={{ width: isDirectAmountType ? "125px" : "105px" }}>AMOUNT</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((item, index) => (
+                    <tr key={index}>
+                      <td>
+                        <div className="inv-out-sno-cell">
+                          <input
+                            type="text"
+                            className="inv-out-sno-input"
+                            value={item.sno}
+                            onChange={e => handleItemChange(index, "sno", e.target.value)}
+                          />
+                          <div className="inv-out-sno-arrows">
+                            <span onClick={() => moveRowUp(index)} title="Move Up">▲</span>
+                            <span onClick={() => moveRowDown(index)} title="Move Down">▼</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="inv-out-cell-input"
+                          value={item.description}
+                          onChange={e => handleItemChange(index, "description", e.target.value)}
+                        />
+                      </td>
+                      <td>
+                        <div className="inv-out-shsb-cell">
+                          <input
+                            type="checkbox"
+                            title="Side Heading"
+                            checked={item.isSideHeading}
+                            onChange={e => handleItemChange(index, "isSideHeading", e.target.checked)}
+                          />
+                          <input
+                            type="checkbox"
+                            title="Sub Bill"
+                            checked={item.isSubBill}
+                            onChange={e => handleItemChange(index, "isSubBill", e.target.checked)}
+                          />
+                        </div>
+                      </td>
+                      {!isDirectAmountType && (
+                        <td>
+                          <input
+                            type="number"
+                            className="inv-out-cell-input"
+                            style={{ textAlign: "center" }}
+                            value={item.noS}
+                            onChange={e => handleItemChange(index, "noS", e.target.value)}
+                          />
+                        </td>
+                      )}
+                      {!isDirectAmountType && (
+                        <td>
+                          <input
+                            type="number"
+                            className="inv-out-cell-input"
+                            style={{ textAlign: "center" }}
+                            value={item.perCand}
+                            onChange={e => handleItemChange(index, "perCand", e.target.value)}
+                          />
+                        </td>
+                      )}
+                      <td>
+                        <input
+                          type="number"
+                          className={isDirectAmountType ? "inv-out-cell-input" : "inv-out-cell-readonly"}
+                          style={isDirectAmountType ? { textAlign: "right", fontWeight: 700, color: "#7c3aed" } : undefined}
+                          readOnly={!isDirectAmountType}
+                          value={item.amount}
+                          onChange={isDirectAmountType ? (e => handleItemChange(index, "amount", e.target.value)) : undefined}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            );
+          })()}
+        </div>
       </div>
 
       {/* Modal Popup */}
@@ -2131,6 +2322,7 @@ const OutwardAbstract = () => {
   const [refNo, setRefNo] = useState("");
   const [toAddress, setToAddress] = useState("");
   const [selectedInvoices, setSelectedInvoices] = useState<any[]>([]);
+  const [savingMode, setSavingMode] = useState<"New" | "Old">("New");
 
   const [clients, setClients] = useState<any[]>([]);
   const [finYrs, setFinYrs] = useState<any[]>([]);
@@ -2217,34 +2409,42 @@ const OutwardAbstract = () => {
 
   const handleSave = () => {
     if (!client || !finYr || !abstractNo || !abstractDate) {
-      alert("Please fill in all required fields marked with *");
+      showToast("Please fill in all required fields marked with *", "warning");
       return;
     }
 
     if (selectedInvoices.length === 0) {
-      alert("Please select at least one invoice to link to the abstract");
+      showToast("Please select at least one invoice to link to the abstract", "warning");
       return;
     }
 
     const promises = selectedInvoices.map((inv) => {
       const payload = {
-        _Client: client,
-        _FinYr: finYr,
-        _AbstractNo: abstractNo,
-        _AbstractDt: abstractDate,
-        _Subject: subject,
-        _RefNo: refNo,
-        _InvoiceNo: inv[2],
-        _TotalAmount: inv[3] || 0,
-        _GrandTotal: inv[3] || 0,
-        _Ident: inv[0] || "0"
+        _AbstractSno: String(abstractNo || ""),
+        _FinYear: String(finYr || ""),
+        _PANNO: "",
+        _AbstractDt: String(abstractDate || ""),
+        _Client: String(client || ""),
+        _ToAddres: String(toAddress || ""),
+        _Subject: String(subject || ""),
+        _REF: String(refNo || ""),
+        _InvoiceDt: String(inv[1] || ""),
+        _InvoiceNo: String(inv[2] || ""),
+        _GrandTotal: String(inv[3] ?? "0"),
+        _UserId: String(getUser()?.userId || ""),
+        _SavingMode: savingMode,
+        _FinYr: String(finYr || ""),
+        _AbstractNo: String(abstractNo || ""),
+        _RefNo: String(refNo || ""),
+        _TotalAmount: String(inv[3] ?? "0"),
+        _Ident: String(inv[0] ?? "0")
       };
       return axios.post(`${API_BASE}Invoices/Save_AbstarctData`, payload);
     });
 
     Promise.all(promises)
       .then(() => {
-        alert("Abstract saved successfully!");
+        showToast("Abstract saved successfully!", "success");
         clearForm();
         if (client && finYr) {
           axios.get(`${API_BASE}Invoices/Load_Invoice_AbstractData?Client=${client}&FinYr=${finYr}`)
@@ -2253,7 +2453,16 @@ const OutwardAbstract = () => {
       })
       .catch(err => {
         console.error(err);
-        alert("Failed to save abstract data.");
+        const respData = err?.response?.data;
+        const detail =
+          respData?.errors
+            ? JSON.stringify(respData.errors)
+            : respData?.title ||
+            respData?.message ||
+            (typeof respData === "string" ? respData : respData ? JSON.stringify(respData) : "") ||
+            err?.message ||
+            "";
+        showToast(detail ? `Failed to save abstract data: ${detail}` : "Failed to save abstract data.", "error");
       });
   };
 
@@ -2278,6 +2487,7 @@ const OutwardAbstract = () => {
           setToAddress(firstRow[7] || "");
           setSubject(firstRow[8] || "");
           setRefNo(firstRow[9] || "");
+          setSavingMode("Old");
 
           const linkedInvoices = res.data.map((row: any) => {
             return [
@@ -2323,7 +2533,7 @@ const OutwardAbstract = () => {
       })
       .catch(err => {
         console.error("Failed to print abstract", err);
-        alert("Failed to load abstract details for printing.");
+        showToast("Failed to load abstract details for printing.", "error");
       });
   };
 
@@ -2339,13 +2549,13 @@ const OutwardAbstract = () => {
         _AbstractNo: sno
       })
         .then(() => {
-          alert("Deleted successfully!");
+          showToast("Deleted successfully!", "success");
           axios.get(`${API_BASE}Invoices/Load_Invoice_AbstractData?Client=${clientName}&FinYr=${yr}`)
             .then(res => setAbstractData(res.data)).catch(console.error);
         })
         .catch(err => {
           console.error(err);
-          alert("Failed to delete abstract.");
+          showToast("Failed to delete abstract.", "error");
         });
     }
   };
@@ -2360,177 +2570,182 @@ const OutwardAbstract = () => {
     setToAddress("");
     setSelectedInvoices([]);
     setUnlinkedInvoices([]);
+    setSavingMode("New");
   };
 
   return (
-    <div>
-      <div className="inv-card-header">
-        <h3 className="inv-card-title">
-          <IonIcon icon={receiptOutline} />
-          Outward Abstract Management
-        </h3>
-        <span className="inv-card-subtitle">Generate &amp; link invoice abstracts</span>
-      </div>
-
-      {/* Row 1: Four input bars in a single row */}
-      <IonRow>
-        <IonCol size="12" sizeSm="6" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Client</FormLabel>
-            <select className="inv-select" value={client} onChange={e => setClient(e.target.value)}>
-              <option value="">Select Client</option>
+    <div className="inv-abs-wrap">
+      {/* Top 3-Column Grid */}
+      <div className="inv-abs-top-grid">
+        {/* Left: Client & To, */}
+        <div className="inv-abs-col-left">
+          <div className={`inv-inw-field ${client ? "has-val" : ""}`}>
+            <label className="inv-inw-floating-label">Client*</label>
+            <select className="inv-inw-control" value={client} onChange={e => setClient(e.target.value)}>
+              <option value="">Client*</option>
               {clients.map((c, i) => <option key={i} value={c[0]}>{c[0]}</option>)}
             </select>
           </div>
-        </IonCol>
-        <IonCol size="12" sizeSm="6" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel>Financial Year</FormLabel>
-            <select className="inv-select" value={finYr} onChange={e => setFinYr(e.target.value)}>
-              <option value="">Select Year</option>
-              {finYrs.map((y, i) => <option key={i} value={y}>{y}</option>)}
-            </select>
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeSm="6" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Abstract No</FormLabel>
-            <input type="text" className="inv-input" style={{ background: "#f1f5f9" }} value={abstractNo} readOnly />
-          </div>
-        </IonCol>
-        <IonCol size="12" sizeSm="6" sizeMd="3">
-          <div className="inv-form-group">
-            <FormLabel required>Abstract Date</FormLabel>
-            <input type="date" className="inv-input" value={abstractDate} onChange={e => setAbstractDate(e.target.value)} />
-            <div className="inv-date-hint">MM/DD/YYYY</div>
-          </div>
-        </IonCol>
-      </IonRow>
-
-      {/* Row 2: To Address and Linked Invoices */}
-      <IonRow>
-        <IonCol size="12" sizeMd="5">
-          <div className="inv-form-group">
-            <FormLabel>To Address</FormLabel>
+          <div className={`inv-inw-field ${toAddress ? "has-val" : ""}`} style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+            <label className="inv-inw-floating-label">To,</label>
             <textarea
-              className="inv-textarea"
-              style={{ height: "128px", minHeight: "128px", maxHeight: "128px", resize: "none", boxSizing: "border-box" }}
+              className="inv-out-textarea"
               placeholder="To,"
               value={toAddress}
               onChange={e => setToAddress(e.target.value)}
             />
           </div>
-        </IonCol>
+        </div>
 
-        <IonCol size="12" sizeMd="7">
-          <div className="inv-form-group">
-            <FormLabel>Linked Invoices</FormLabel>
-            <div
-              className="inv-table-wrapper inv-scrollable"
-              style={{ height: "128px", minHeight: "128px", maxHeight: "128px", boxSizing: "border-box", overflowY: "auto" }}
-            >
-              <table className="inv-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: "50px", textAlign: "center" }}>Select</th>
-                    <th>Invoice Date</th>
-                    <th>Invoice No</th>
-                    <th>Grand Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {unlinkedInvoices.map((ui, i) => (
-                    <tr key={i}>
-                      <td style={{ textAlign: "center" }}>
-                        <input
-                          type="checkbox"
-                          style={{ cursor: "pointer" }}
-                          checked={selectedInvoices.some(item => item[2] === ui[2])}
-                          onChange={() => toggleInvoiceSelection(ui)}
-                        />
-                      </td>
-                      <td>{ui[1]}</td>
-                      <td className="inv-badge-ref">{ui[2]}</td>
-                      <td style={{ fontWeight: 700, color: "#dc2626" }}>₹ {ui[3]}</td>
-                    </tr>
-                  ))}
-                  {unlinkedInvoices.length === 0 && (
-                    <tr>
-                      <td colSpan={4} style={{ textAlign: "center", color: "#94a3b8", padding: "10px" }}>
-                        No unlinked invoices found
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+        {/* Middle: Financial Year, Abstract No, Abstract Date */}
+        <div className="inv-abs-col-mid">
+          <div className={`inv-inw-field ${finYr ? "has-val" : ""}`}>
+            <label className="inv-inw-floating-label">Financial Year</label>
+            <select className="inv-inw-control" value={finYr} onChange={e => setFinYr(e.target.value)}>
+              <option value="">Financial Year</option>
+              {finYrs.map((y, i) => <option key={i} value={y}>{y}</option>)}
+            </select>
           </div>
-        </IonCol>
-      </IonRow>
 
-      <div style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
-        <textarea
-          className="inv-textarea"
-          style={{ height: "65px", width: "100%" }}
-          placeholder="Subject"
-          value={subject}
-          onChange={e => setSubject(e.target.value)}
-        />
-        <input
-          type="text"
-          className="inv-input"
-          style={{ width: "100%" }}
-          placeholder="Reference No"
-          value={refNo}
-          onChange={e => setRefNo(e.target.value)}
-        />
+          <div className={`inv-inw-field ${abstractNo ? "has-val" : ""}`}>
+            <label className="inv-inw-floating-label">Abstract No*</label>
+            <input
+              type="text"
+              placeholder="Abstract No*"
+              className="inv-inw-control"
+              value={abstractNo}
+              readOnly
+            />
+          </div>
+
+          <div className={`inv-inw-field ${abstractDate ? "has-val" : ""}`}>
+            <label className="inv-inw-floating-label">Abstract Date*</label>
+            <div className="inv-abs-date-wrap">
+              <input
+                type={abstractDate ? "date" : "text"}
+                placeholder="Abstract Date*"
+                onFocus={e => (e.currentTarget.type = "date")}
+                onBlur={e => { if (!e.currentTarget.value) e.currentTarget.type = "text"; }}
+                className="inv-abs-date-input"
+                value={abstractDate}
+                onChange={e => setAbstractDate(e.target.value)}
+              />
+              {abstractDate && (
+                <button
+                  type="button"
+                  className="inv-trk-date-clear"
+                  title="Clear Date"
+                  onClick={() => setAbstractDate("")}
+                >
+                  <IonIcon icon={closeOutline} />
+                </button>
+              )}
+            </div>
+            <div className="inv-inw-date-hint">MM/DD/YYYY</div>
+          </div>
+        </div>
+
+        {/* Right: Unlinked / Linked Invoices Table */}
+        <div className="inv-abs-invoices-wrap inv-scrollable">
+          <table className="inv-abs-invoices-table">
+            <thead>
+              <tr>
+                <th style={{ width: "54px", textAlign: "center" }}>Select</th>
+                <th>Invoice Dt</th>
+                <th>Invoice No</th>
+                <th>GrandTotal</th>
+              </tr>
+            </thead>
+            <tbody>
+              {unlinkedInvoices.map((ui, i) => (
+                <tr key={i}>
+                  <td style={{ textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      style={{ width: "15px", height: "15px", cursor: "pointer" }}
+                      checked={selectedInvoices.some(item => item[2] === ui[2])}
+                      onChange={() => toggleInvoiceSelection(ui)}
+                    />
+                  </td>
+                  <td>{ui[1]}</td>
+                  <td className="inv-inw-ref-red">{ui[2]}</td>
+                  <td>{ui[3]}</td>
+                </tr>
+              ))}
+              {unlinkedInvoices.length === 0 && (
+                <tr>
+                  <td colSpan={4} style={{ textAlign: "center", color: "#94a3b8", padding: "18px" }}>
+                    No unlinked invoices found
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", margin: "8px 0 10px" }}>
-        <button type="button" className="inv-btn inv-btn-danger-outline inv-btn-sm" onClick={clearForm}>
+      {/* Subject & Reference No */}
+      <div className="inv-abs-mid-fields">
+        <div className={`inv-inw-field ${subject ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Subject</label>
+          <textarea
+            className="inv-abs-subject"
+            placeholder="Subject"
+            value={subject}
+            onChange={e => setSubject(e.target.value)}
+          />
+        </div>
+        <div className={`inv-inw-field ${refNo ? "has-val" : ""}`}>
+          <label className="inv-inw-floating-label">Reference No</label>
+          <input
+            type="text"
+            className="inv-inw-control"
+            placeholder="Reference No"
+            value={refNo}
+            onChange={e => setRefNo(e.target.value)}
+          />
+        </div>
+      </div>
+
+      {/* Centered Save / Clear Buttons */}
+      <div className="inv-inw-actions" style={{ marginBottom: "10px" }}>
+        <button type="button" className="inv-inw-btn inv-inw-btn-save" onClick={handleSave}>
+          <IonIcon icon={downloadOutline} />
+          <span>Save</span>
+        </button>
+        <button type="button" className="inv-inw-btn inv-inw-btn-cancel" onClick={clearForm}>
           <IonIcon icon={closeOutline} />
           <span>Clear</span>
         </button>
-        <button type="button" className="inv-btn inv-btn-primary inv-btn-sm" onClick={handleSave}>
-          <IonIcon icon={checkmarkCircleOutline} />
-          <span>Save Abstract</span>
-        </button>
       </div>
 
-      <div className="inv-card-header" style={{ marginTop: "6px" }}>
-        <h3 className="inv-card-title">
-          <IonIcon icon={listOutline} />
-          Abstract Registry
-        </h3>
-        <span className="inv-card-subtitle">{abstractData.length} records</span>
-      </div>
-
-      <div className="inv-table-wrapper inv-scrollable" style={{ height: "calc(100vh - 380px)", maxHeight: "calc(100vh - 380px)", minHeight: "200px", overflowY: "auto" }}>
-        <table className="inv-table">
+      {/* Bottom Abstract Registry Table */}
+      <div className="inv-abs-registry-wrap inv-scrollable">
+        <table className="inv-abs-registry-table">
           <thead>
             <tr>
-              <th>S.No</th>
-              <th>Abstract Date</th>
+              <th style={{ width: "90px" }}>Sno</th>
+              <th style={{ width: "130px" }}>AbstractDt</th>
               <th>Client</th>
-              <th>Fin. Year</th>
-              <th>Total Amount</th>
-              <th style={{ textAlign: "center", width: "50px" }}>Print</th>
-              <th style={{ textAlign: "center", width: "50px" }}>Edit</th>
-              <th style={{ textAlign: "center", width: "50px" }}>Delete</th>
+              <th style={{ width: "110px" }}>Finyr</th>
+              <th style={{ width: "130px" }}>TotalAmount</th>
+              <th style={{ width: "70px", textAlign: "center" }}>Print</th>
+              <th style={{ width: "60px", textAlign: "center" }}>Edit</th>
+              <th style={{ width: "65px", textAlign: "center" }}>Delete</th>
             </tr>
           </thead>
           <tbody>
             {abstractData.map((ab, i) => (
               <tr key={i}>
-                <td style={{ fontWeight: 700 }}>{ab[0]}</td>
+                <td>{ab[0]}</td>
                 <td>{ab[1] ? ab[1].split('T')[0] : ""}</td>
-                <td style={{ fontWeight: 600 }}>{ab[2]}</td>
+                <td>{ab[2]}</td>
                 <td>{ab[3]}</td>
-                <td style={{ fontWeight: 800, color: "#dc2626" }}>₹ {ab[4]}</td>
+                <td>{ab[4]}</td>
                 <td style={{ textAlign: "center" }}>
                   <button
                     type="button"
-                    className="inv-action-download-btn"
+                    className="inv-abs-print-btn"
                     title="Print / Download Abstract"
                     onClick={() => handlePrintAbstract(ab)}
                   >
@@ -2561,7 +2776,7 @@ const OutwardAbstract = () => {
             ))}
             {abstractData.length === 0 && (
               <tr>
-                <td colSpan={8} style={{ textAlign: "center", color: "#94a3b8", padding: "28px" }}>
+                <td colSpan={8} style={{ textAlign: "center", color: "#94a3b8", padding: "24px" }}>
                   No abstract records found
                 </td>
               </tr>
