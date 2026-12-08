@@ -39,7 +39,8 @@ import {
 } from "ionicons/icons";
 import axios from "axios";
 import { Capacitor } from "@capacitor/core";
-import { Camera as CapCamera, CameraResultType, CameraSource } from "@capacitor/camera";
+import { Camera as CapCamera, CameraDirection, CameraResultType, CameraSource } from "@capacitor/camera";
+import { Geolocation as CapGeolocation } from "@capacitor/geolocation";
 import "./OnDuties.css";
 import "../components/requests/RequestList.css";
 import {
@@ -57,7 +58,6 @@ import {
   X,
   Check,
   Camera,
-  Upload,
   Eye,
   RotateCw,
   Gauge,
@@ -347,6 +347,9 @@ type VisitItem = {
   localTransportAmount?: string;
   localTransportImage?: File | string | null;
   visitSlipImage: File | string | null;
+  faceCount?: number | null;
+  faceStatus?: "idle" | "checking" | "ok" | "no_faces" | "error";
+  faceMatchedEmpCodes?: string[];
   remarks: string,
 };
 type TripDayItem = {
@@ -470,6 +473,9 @@ const emptyVisit = (defaultFromTime: string = "", defaultEmpCodes: string[] = []
   localTransportImage: null,
 
   visitSlipImage: null,
+  faceCount: null,
+  faceStatus: "idle",
+  faceMatchedEmpCodes: [],
   remarks: "",
 });
 const emptyTripDay = (
@@ -1035,17 +1041,12 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
   }, [dayTripCampConfirm.open, dayTripCampConfirm.secondsLeft]);
 
   // Asks the same "this starts/ends the camp" question dayTripCampConfirm
-  // asks at Save Trip, but right at the Reading From/To upload click -
-  // before the file picker even opens - since the photo itself can only be
-  // replaced for 5 minutes after upload (see READING_EDIT_MS). Waiting
+  // asks at Save Trip, but right at the Reading From/To camera click -
+  // before the camera opens - since the photo itself can only be
+  // replaced for 5 minutes after capture (see READING_EDIT_MS). Waiting
   // until Save Trip to ask meant the photo could already be locked in,
   // with visits/remarks still unsaved, by the time "No" was even an
-  // option. refs below let "Yes" open the real file picker afterwards -
-  // that click is its own fresh user gesture, so browsers allow it same as
-  // any other button-triggered picker.
-  const readingFromInputRef = useRef<HTMLInputElement>(null);
-  const readingToInputRef = useRef<HTMLInputElement>(null);
-  const readingUploadBypassRef = useRef<{ from: boolean; to: boolean }>({ from: false, to: false });
+  // option.
   // Tracks which (dutyDate|which) pairs already got a "yes" here, so
   // saveDayTripModal doesn't ask the same start/end question a second time
   // - it still separately validates the actual reading numbers at save
@@ -1061,12 +1062,49 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     | { type: "visitSlip"; visitIndex: number }
     | { type: "localTransport"; visitIndex: number };
 
+  type PhotoGeoStamp = {
+    lat: string;
+    lng: string;
+    accuracy: number;
+    placeName: string;
+    capturedAt: string;
+  };
+
+  type SelfieMatchedEmployee = {
+    empCode: string;
+    empName: string;
+    confidence: number;
+    isOnDuty: boolean;
+  };
+
+  type SelfieConfirmState = {
+    open: boolean;
+    tripIndex: number;
+    visitIndex: number;
+    previewUrl: string;
+    faceCount: number;
+    matchedEmployees: SelfieMatchedEmployee[];
+    unmatchedFaceCount: number;
+    dutyRoster: { code: string; name: string }[];
+    selectedCodes: string[];
+    maxSelectable: number;
+    modifyMode: boolean;
+    manualQuery: string;
+  };
+
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
   const [cameraFacing, setCameraFacing] = useState<"user" | "environment">("environment");
   const [activeCameraTarget, setActiveCameraTarget] = useState<CameraTarget | null>(null);
+  const [cameraGeoStatus, setCameraGeoStatus] = useState<"idle" | "fetching" | "ready" | "error">("idle");
+  const [cameraGeoInfo, setCameraGeoInfo] = useState<PhotoGeoStamp | null>(null);
+  const [isCapturingPhoto, setIsCapturingPhoto] = useState(false);
+  const [selfieConfirm, setSelfieConfirm] = useState<SelfieConfirmState | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraGeoLatestRef = useRef<PhotoGeoStamp | null>(null);
+  const cameraGeoPromiseRef = useRef<Promise<PhotoGeoStamp | null> | null>(null);
+  const lastRawSelfieRef = useRef<Record<string, { file: File; previewUrl: string }>>({});
 
   // Keep active stream attached to video element
   useEffect(() => {
@@ -1089,6 +1127,444 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     }
     const blob = new Blob([ab], { type: mimeType });
     return new File([blob], filename, { type: mimeType });
+  };
+
+  const getCameraTargetLabel = (target: CameraTarget): string => {
+    if (target.type === "readingFrom") return "Start Reading";
+    if (target.type === "readingTo") return "Closing Reading";
+    if (target.type === "fuel") return "Fuel Bill";
+    if (target.type === "visitSlip") return `Visit #${target.visitIndex + 1} Selfie`;
+    return `Visit #${target.visitIndex + 1} Transport`;
+  };
+
+  const getDutyRosterForSelfie = (): { code: string; name: string }[] => {
+    const raw = formatEmployeeNames(selectedDutyRow?.empNames || "");
+    const seen = new Set<string>();
+    const list: { code: string; name: string }[] = [];
+    for (const item of raw) {
+      const c = String(item?.code || "").trim();
+      if (!c || seen.has(c)) continue;
+      seen.add(c);
+      list.push({ code: c, name: String(item?.name || c).trim() });
+    }
+    if (empCode && !seen.has(empCode)) {
+      list.unshift({ code: empCode, name: empName || empCode });
+    }
+    return list;
+  };
+
+  const updateTripVisitFields = (
+    tripIndex: number,
+    visitIndex: number,
+    patch: Partial<VisitItem>
+  ) => {
+    setTripDaysByDuty((prev) => {
+      const list = [...(prev[selectedDutyId] || [])];
+      if (!list[tripIndex]) return prev;
+      const visits = [...(list[tripIndex].visits || [])];
+      if (!visits[visitIndex]) return prev;
+      visits[visitIndex] = { ...visits[visitIndex], ...patch };
+      list[tripIndex] = { ...list[tripIndex], visits };
+      return { ...prev, [selectedDutyId]: list };
+    });
+  };
+
+  const closeSelfieConfirm = () => {
+    setSelfieConfirm(null);
+  };
+
+  const openModifySelfieTeam = (tripIndex: number, visitIndex: number, visit: VisitItem) => {
+    const roster = getDutyRosterForSelfie();
+    const fc = typeof visit.faceCount === "number" ? visit.faceCount : 0;
+    const maxSel = fc > 0 ? fc : Math.max(1, roster.length);
+    const currentCodes = Array.from(new Set([...(visit.empCodes || []), ...(empCode ? [empCode] : [])]))
+      .slice(0, maxSel);
+    const key = `${tripIndex}-${visitIndex}`;
+    const previewUrl =
+      lastRawSelfieRef.current[key]?.previewUrl ||
+      (typeof visit.visitSlipImage === "string"
+        ? (visit.visitSlipImage.startsWith("http") ? visit.visitSlipImage : `${API_BASE.replace(/\/api\/?$/, "")}${visit.visitSlipImage}`)
+        : visit.visitSlipImage instanceof File
+          ? URL.createObjectURL(visit.visitSlipImage)
+          : "");
+    const matchedEmployees: SelfieMatchedEmployee[] = (visit.faceMatchedEmpCodes || []).map((code) => {
+      const r = roster.find((x) => x.code === code);
+      const fromMaster = team.find((e) => String(e.EmpCode).trim() === code);
+      return {
+        empCode: code,
+        empName: r?.name || fromMaster?.EmpName || code,
+        confidence: 0,
+        isOnDuty: !!r,
+      };
+    });
+    setSelfieConfirm({
+      open: true,
+      tripIndex,
+      visitIndex,
+      previewUrl,
+      faceCount: fc,
+      matchedEmployees,
+      unmatchedFaceCount: Math.max(0, fc - matchedEmployees.length),
+      dutyRoster: roster,
+      selectedCodes: currentCodes,
+      maxSelectable: maxSel,
+      modifyMode: true,
+      manualQuery: "",
+    });
+  };
+
+  const analyzeVisitSelfie = async (
+    rawFile: File,
+    tripIndex: number,
+    visitIndex: number,
+    previewUrl: string
+  ) => {
+    const key = `${tripIndex}-${visitIndex}`;
+    lastRawSelfieRef.current[key] = { file: rawFile, previewUrl };
+
+    updateTripVisitFields(tripIndex, visitIndex, {
+      faceStatus: "checking",
+      faceCount: null,
+      faceMatchedEmpCodes: [],
+    });
+
+    const dutyRoster = getDutyRosterForSelfie();
+    const formData = new FormData();
+    formData.append("image", rawFile);
+    formData.append("dutyEmpCodes", dutyRoster.map((e) => e.code).join(","));
+
+    try {
+      const res = await api.post("OnDuty/analyze_visit_selfie", formData, {
+        headers: {
+          ...authHeaders(),
+          "Content-Type": "multipart/form-data",
+        },
+      });
+      const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+      const faceCount = Number(data?.faceCount ?? 0);
+      const matchedEmpCodes: string[] = Array.isArray(data?.matchedEmpCodes)
+        ? data.matchedEmpCodes.map((c: any) => String(c).trim()).filter(Boolean)
+        : [];
+      const matchedEmployees: SelfieMatchedEmployee[] = Array.isArray(data?.matchedEmployees)
+        ? data.matchedEmployees.map((m: any) => ({
+            empCode: String(m?.empCode ?? "").trim(),
+            empName: String(m?.empName ?? "").trim(),
+            confidence: Number(m?.confidence ?? 0),
+            isOnDuty: m?.isOnDuty !== false,
+          }))
+        : [];
+      const unmatchedFaceCount = Number(
+        data?.unmatchedFaceCount ?? Math.max(0, faceCount - matchedEmployees.length)
+      );
+
+      if (faceCount <= 0) {
+        updateTripVisitFields(tripIndex, visitIndex, {
+          faceCount: 0,
+          faceStatus: "no_faces",
+          faceMatchedEmpCodes: [],
+        });
+
+        const currentTrip = (tripDaysByDuty[selectedDutyId] || [])[tripIndex];
+        const currentCodes = currentTrip?.visits?.[visitIndex]?.empCodes || (empCode ? [empCode] : []);
+
+        setSelfieConfirm({
+          open: true,
+          tripIndex,
+          visitIndex,
+          previewUrl,
+          faceCount: 0,
+          matchedEmployees: [],
+          unmatchedFaceCount: 0,
+          dutyRoster,
+          selectedCodes: Array.from(new Set([...currentCodes, ...(empCode ? [empCode] : [])])),
+          maxSelectable: Math.max(1, dutyRoster.length),
+          modifyMode: false,
+          manualQuery: "",
+        });
+        notify("No faces detected in selfie — please review or retake", "warning");
+        return;
+      }
+
+      const maxSelectable = Math.max(1, faceCount);
+      const rosterCodeSet = new Set(dutyRoster.map((r) => r.code));
+      const proposed: string[] = [];
+
+      // Only pre-select genuinely AI-matched On-Duty employees (never falsely claim
+      // the logged-in user was recognized by AI when they are not in the photo).
+      for (const code of matchedEmpCodes) {
+        if (rosterCodeSet.has(code) && !proposed.includes(code) && proposed.length < maxSelectable) {
+          proposed.push(code);
+        }
+      }
+
+      const currentTrip = (tripDaysByDuty[selectedDutyId] || [])[tripIndex];
+      const existingOwner = String(currentTrip?.visits?.[visitIndex]?.followUpBy || "").trim();
+      updateTripVisitFields(tripIndex, visitIndex, {
+        faceCount,
+        faceStatus: "ok",
+        faceMatchedEmpCodes: matchedEmpCodes,
+        ...(proposed.length > 0
+          ? {
+              empCodes: proposed,
+              ...(existingOwner && !proposed.includes(existingOwner) ? { followUpBy: "" } : {}),
+            }
+          : {}),
+      });
+
+      // Always open in Review & Confirm mode first so the user sees the real AI
+      // detection results (On-Duty, Non On-Duty Employee, or Unrecognized) and
+      // can Confirm or Modify / Enter Manually.
+      setSelfieConfirm({
+        open: true,
+        tripIndex,
+        visitIndex,
+        previewUrl,
+        faceCount,
+        matchedEmployees,
+        unmatchedFaceCount,
+        dutyRoster,
+        selectedCodes: proposed,
+        maxSelectable,
+        modifyMode: false,
+        manualQuery: "",
+      });
+    } catch (err) {
+      console.warn("[OnDuty] analyze_visit_selfie failed:", err);
+      updateTripVisitFields(tripIndex, visitIndex, {
+        faceStatus: "error",
+        faceCount: null,
+        faceMatchedEmpCodes: [],
+      });
+      notify("Could not verify faces right now. Tap Retry on the visit badge.", "warning");
+    }
+  };
+
+  const fetchPhotoGeoLocation = async (): Promise<PhotoGeoStamp | null> => {
+    try {
+      let latNum: number | null = null;
+      let lngNum: number | null = null;
+      let accNum = 0;
+
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const perm = await CapGeolocation.checkPermissions();
+          if (perm.location !== "granted" && perm.coarseLocation !== "granted") {
+            await CapGeolocation.requestPermissions();
+          }
+          const pos = await CapGeolocation.getCurrentPosition({
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 10000,
+          });
+          latNum = pos.coords.latitude;
+          lngNum = pos.coords.longitude;
+          accNum = Math.round(pos.coords.accuracy || 0);
+        } catch (capGeoErr) {
+          console.warn("[OnDuty Camera] Capacitor Geolocation failed, trying web geolocation:", capGeoErr);
+        }
+      }
+
+      if ((latNum === null || lngNum === null) && navigator?.geolocation) {
+        const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 10000,
+          });
+        });
+        latNum = pos.coords.latitude;
+        lngNum = pos.coords.longitude;
+        accNum = Math.round(pos.coords.accuracy || 0);
+      }
+
+      if (latNum === null || lngNum === null) return null;
+
+      const lat = latNum.toFixed(6);
+      const lng = lngNum.toFixed(6);
+      let placeName = "";
+      try {
+        // Cap reverse-geocoding wait so photo capture stays responsive even on slow mobile data.
+        placeName = await Promise.race<string>([
+          placeNameFromCoords(lat, lng).catch(() => ""),
+          new Promise<string>((resolve) => setTimeout(() => resolve(""), 3500)),
+        ]);
+      } catch {
+        placeName = "";
+      }
+
+      return {
+        lat,
+        lng,
+        accuracy: accNum,
+        placeName: placeName.trim(),
+        capturedAt: `${nowIST().format("DD-MM-YYYY hh:mm:ss A")} IST`,
+      };
+    } catch (err) {
+      console.warn("[OnDuty Camera] Could not capture GPS for photo:", err);
+      return null;
+    }
+  };
+
+  const startCameraGeoPrefetch = () => {
+    cameraGeoLatestRef.current = null;
+    setCameraGeoInfo(null);
+    setCameraGeoStatus("fetching");
+    const promise = fetchPhotoGeoLocation().then((info) => {
+      cameraGeoLatestRef.current = info;
+      setCameraGeoInfo(info);
+      setCameraGeoStatus(info ? "ready" : "error");
+      return info;
+    });
+    cameraGeoPromiseRef.current = promise;
+    return promise;
+  };
+
+  const drawGeoStampOnCanvas = (
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    geo: PhotoGeoStamp | null,
+    target: CameraTarget
+  ) => {
+    const base = Math.min(width, height);
+    const padX = Math.max(14, Math.round(width * 0.022));
+    const padY = Math.max(10, Math.round(base * 0.018));
+    const accentW = Math.max(4, Math.round(width * 0.005));
+
+    const titleSize = Math.max(14, Math.min(34, Math.round(width * 0.024)));
+    const coordSize = Math.max(12, Math.min(28, Math.round(width * 0.02)));
+    const metaSize = Math.max(11, Math.min(24, Math.round(width * 0.017)));
+    const lineGap = Math.max(4, Math.round(titleSize * 0.34));
+
+    const timestamp = `${nowIST().format("DD-MM-YYYY hh:mm:ss A")} IST`;
+    const empLabel = [empCode, empName].filter(Boolean).join(" - ");
+    const targetLabel = getCameraTargetLabel(target);
+
+    const line1 = geo
+      ? geo.placeName || `GPS: ${geo.lat}, ${geo.lng}`
+      : "GPS Location Unavailable";
+    const line2 = geo
+      ? `Lat: ${geo.lat}   |   Lng: ${geo.lng}${geo.accuracy > 0 ? `   (±${geo.accuracy}m)` : ""}`
+      : "Enable Location / GPS to embed coordinates";
+    const line3 = [timestamp, empLabel, targetLabel].filter(Boolean).join("  •  ");
+
+    const barH = padY * 2 + titleSize + coordSize + metaSize + lineGap * 2;
+    const barY = height - barH;
+    const textX = padX + accentW + Math.max(10, Math.round(width * 0.012));
+    const maxTextW = Math.max(100, width - textX - padX);
+
+    const fitText = (text: string, maxW: number): string => {
+      if (ctx.measureText(text).width <= maxW) return text;
+      let s = text;
+      while (s.length > 3 && ctx.measureText(s + "...").width > maxW) {
+        s = s.slice(0, -1);
+      }
+      return s + "...";
+    };
+
+    ctx.save();
+    // Frosted dark strip across bottom of photo
+    ctx.fillStyle = "rgba(15, 23, 42, 0.80)";
+    ctx.fillRect(0, barY, width, barH);
+
+    // Subtle top border line
+    ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.fillRect(0, barY, width, 1);
+
+    // Amber accent bar on left
+    ctx.fillStyle = geo ? "#f59e0b" : "#ef4444";
+    ctx.fillRect(padX, barY + padY, accentW, barH - padY * 2);
+
+    ctx.textBaseline = "top";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
+    ctx.shadowBlur = 3;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+
+    // Line 1: Place name + small pin indicator
+    let y = barY + padY;
+    const pinR = Math.max(4, Math.round(titleSize * 0.28));
+    ctx.beginPath();
+    ctx.arc(textX + pinR, y + titleSize * 0.5, pinR, 0, Math.PI * 2);
+    ctx.fillStyle = geo ? "#f59e0b" : "#ef4444";
+    ctx.fill();
+
+    ctx.font = `700 ${titleSize}px "Segoe UI", Arial, sans-serif`;
+    ctx.fillStyle = "#ffffff";
+    const line1X = textX + pinR * 2 + Math.max(6, Math.round(titleSize * 0.35));
+    ctx.fillText(fitText(line1, maxTextW - (line1X - textX)), line1X, y);
+
+    // Line 2: Coordinates & accuracy
+    y += titleSize + lineGap;
+    ctx.font = `600 ${coordSize}px Consolas, "Segoe UI", monospace`;
+    ctx.fillStyle = geo ? "#fbbf24" : "#fca5a5";
+    ctx.fillText(fitText(line2, maxTextW), textX, y);
+
+    // Line 3: Date/time + employee + photo type
+    y += coordSize + lineGap;
+    ctx.font = `500 ${metaSize}px "Segoe UI", Arial, sans-serif`;
+    ctx.fillStyle = "#e2e8f0";
+    ctx.fillText(fitText(line3, maxTextW), textX, y);
+
+    ctx.restore();
+  };
+
+  const stampBase64WithGeo = async (
+    base64Data: string,
+    target: CameraTarget,
+    geo: PhotoGeoStamp | null,
+    filename: string
+  ): Promise<File> => {
+    const dataUrl = base64Data.startsWith("data:")
+      ? base64Data
+      : `data:image/jpeg;base64,${base64Data}`;
+
+    return new Promise<File>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const MAX_DIM = 1920;
+          let w = img.naturalWidth || img.width || 1280;
+          let h = img.naturalHeight || img.height || 720;
+          if (Math.max(w, h) > MAX_DIM) {
+            const ratio = MAX_DIM / Math.max(w, h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(base64ToFile(base64Data, filename, "image/jpeg"));
+            return;
+          }
+
+          ctx.drawImage(img, 0, 0, w, h);
+          drawGeoStampOnCanvas(ctx, w, h, geo, target);
+
+          canvas.toBlob(
+            (blob) => {
+              if (blob) {
+                resolve(new File([blob], filename, { type: "image/jpeg" }));
+              } else {
+                resolve(base64ToFile(base64Data, filename, "image/jpeg"));
+              }
+            },
+            "image/jpeg",
+            0.90
+          );
+        } catch (err) {
+          console.warn("[OnDuty Camera] Geo stamp failed, falling back to raw image:", err);
+          resolve(base64ToFile(base64Data, filename, "image/jpeg"));
+        }
+      };
+      img.onerror = () => {
+        resolve(base64ToFile(base64Data, filename, "image/jpeg"));
+      };
+      img.src = dataUrl;
+    });
   };
 
   const applyCapturedFile = (target: CameraTarget, file: File) => {
@@ -1157,17 +1633,32 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     // 1. Native Capacitor (Android / iOS app)
     if (Capacitor.isNativePlatform()) {
       try {
+        // Start fetching GPS in parallel while the employee frames and takes the photo.
+        const geoPromise = fetchPhotoGeoLocation();
+
         const image = await CapCamera.getPhoto({
           quality: 90,
           allowEditing: false,
           resultType: CameraResultType.Base64,
           source: CameraSource.Camera,
+          direction: facing === "user" ? CameraDirection.Front : CameraDirection.Rear,
         });
 
         if (image && image.base64String) {
-          const file = base64ToFile(image.base64String, filename, "image/jpeg");
+          const geo = await geoPromise;
+          const rawFile = base64ToFile(image.base64String, filename, "image/jpeg");
+          const file = await stampBase64WithGeo(image.base64String, target, geo, filename);
           applyCapturedFile(target, file);
-          notify("Photo captured successfully!", "success");
+          notify(
+            geo
+              ? "Photo captured with GPS location!"
+              : "Photo captured (GPS unavailable — enable location permission)",
+            geo ? "success" : "warning"
+          );
+          if (target.type === "visitSlip" && editingTripIndex !== null && editingTripIndex !== undefined) {
+            const previewUrl = URL.createObjectURL(file);
+            void analyzeVisitSelfie(rawFile, editingTripIndex, target.visitIndex, previewUrl);
+          }
           return;
         }
       } catch (capErr: any) {
@@ -1213,6 +1704,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
         cameraStreamRef.current = stream;
         setCameraStream(stream);
         setCameraOpen(true);
+        void startCameraGeoPrefetch();
 
         setTimeout(() => {
           if (cameraVideoRef.current) {
@@ -1228,11 +1720,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           setCameraStream(null);
         }
         setCameraOpen(false);
-        notify("Camera access unavailable. Opening file selector...", "warning");
+        setActiveCameraTarget(null);
+        notify("Camera access is required. Please allow camera permission to take a live photo.", "warning");
+        return;
       }
     }
 
-    triggerTargetFileInput(target);
+    setActiveCameraTarget(null);
+    notify("Live camera is unavailable on this browser/device. Gallery upload is disabled; please use a camera-enabled device or the mobile app.", "warning");
   };
 
   const switchWebCamera = async () => {
@@ -1278,34 +1773,77 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     }
   };
 
-  const captureWebCameraPhoto = () => {
-    if (!cameraVideoRef.current || !activeCameraTarget) return;
+  const captureWebCameraPhoto = async () => {
+    if (!cameraVideoRef.current || !activeCameraTarget || isCapturingPhoto) return;
+    setIsCapturingPhoto(true);
+    const target = activeCameraTarget;
     const video = cameraVideoRef.current;
+
+    // Freeze the current video frame immediately so hand movement during GPS lookup won't blur the shot.
     const canvas = document.createElement("canvas");
     canvas.width = video.videoWidth || 1280;
     canvas.height = video.videoHeight || 720;
 
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) {
+      setIsCapturingPhoto(false);
+      return;
+    }
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
+    // For visit selfies, grab the unstamped raw frame first so the bottom GPS strip
+    // cannot interfere with face detection.
+    let rawSelfieBlob: Blob | null = null;
+    if (target.type === "visitSlip") {
+      rawSelfieBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), "image/jpeg", 0.90)
+      );
+    }
+
+    let geo: PhotoGeoStamp | null = cameraGeoLatestRef.current;
+    if (!geo) {
+      try {
+        geo = cameraGeoPromiseRef.current
+          ? await cameraGeoPromiseRef.current
+          : await fetchPhotoGeoLocation();
+      } catch {
+        geo = null;
+      }
+    }
+
+    drawGeoStampOnCanvas(ctx, canvas.width, canvas.height, geo, target);
+
     let filenamePrefix = "od_photo";
-    if (activeCameraTarget.type === "readingFrom") filenamePrefix = "start_reading";
-    else if (activeCameraTarget.type === "readingTo") filenamePrefix = "closing_reading";
-    else if (activeCameraTarget.type === "fuel") filenamePrefix = "fuel_bill";
-    else if (activeCameraTarget.type === "visitSlip") filenamePrefix = `visit_${activeCameraTarget.visitIndex + 1}_slip`;
-    else if (activeCameraTarget.type === "localTransport") filenamePrefix = `visit_${activeCameraTarget.visitIndex + 1}_transport`;
+    if (target.type === "readingFrom") filenamePrefix = "start_reading";
+    else if (target.type === "readingTo") filenamePrefix = "closing_reading";
+    else if (target.type === "fuel") filenamePrefix = "fuel_bill";
+    else if (target.type === "visitSlip") filenamePrefix = `visit_${target.visitIndex + 1}_slip`;
+    else if (target.type === "localTransport") filenamePrefix = `visit_${target.visitIndex + 1}_transport`;
 
     const filename = `${filenamePrefix}_${Date.now()}.jpg`;
+    const tripIdxSnapshot = editingTripIndex;
 
     canvas.toBlob(
       (blob) => {
         if (blob) {
           const file = new File([blob], filename, { type: "image/jpeg" });
-          applyCapturedFile(activeCameraTarget, file);
-          notify("Photo captured successfully!", "success");
+          applyCapturedFile(target, file);
+          notify(
+            geo
+              ? "Photo captured with GPS location!"
+              : "Photo captured (GPS unavailable — enable location permission)",
+            geo ? "success" : "warning"
+          );
+          if (target.type === "visitSlip" && tripIdxSnapshot !== null && tripIdxSnapshot !== undefined) {
+            const rawFile = rawSelfieBlob
+              ? new File([rawSelfieBlob], `raw_${filename}`, { type: "image/jpeg" })
+              : file;
+            const previewUrl = URL.createObjectURL(file);
+            void analyzeVisitSelfie(rawFile, tripIdxSnapshot, target.visitIndex, previewUrl);
+          }
         }
+        setIsCapturingPhoto(false);
         closeWebCamera();
       },
       "image/jpeg",
@@ -1324,27 +1862,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     if (cameraVideoRef.current) {
       cameraVideoRef.current.srcObject = null;
     }
+    cameraGeoLatestRef.current = null;
+    cameraGeoPromiseRef.current = null;
+    setCameraGeoInfo(null);
+    setCameraGeoStatus("idle");
+    setIsCapturingPhoto(false);
     setCameraStream(null);
     setCameraOpen(false);
     setActiveCameraTarget(null);
-  };
-
-  const triggerTargetFileInput = (target: CameraTarget) => {
-    closeWebCamera();
-    if (target.type === "readingFrom") {
-      readingUploadBypassRef.current.from = true;
-      readingFromInputRef.current?.click();
-    } else if (target.type === "readingTo") {
-      readingUploadBypassRef.current.to = true;
-      readingToInputRef.current?.click();
-    } else if (target.type === "fuel") {
-      document.getElementById("dt-fuel-file-input")?.click();
-    } else if (target.type === "visitSlip") {
-      saveModalScroll(`dt-visit-box-${target.visitIndex}`);
-      document.getElementById(`dt-visit-slip-${target.visitIndex}`)?.click();
-    } else if (target.type === "localTransport") {
-      document.getElementById(`dt-loc-trans-${target.visitIndex}`)?.click();
-    }
   };
 
   const triggerReadingCamera = (which: "from" | "to") => {
@@ -1390,7 +1915,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       setReadingUploadConfirm({
         open: true,
         which: "from",
-        actionType: "camera",
         dutyDate: trip.dutyDate,
         title: isDailyShuttle ? "Start today's camp?" : "Start this trip's camp?",
         text: isDailyShuttle
@@ -1418,89 +1942,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       setReadingUploadConfirm({
         open: true,
         which: "to",
-        actionType: "camera",
-        dutyDate: trip.dutyDate,
-        title: isDailyShuttle ? "End today's camp?" : "End this trip's camp?",
-        text: isDailyShuttle
-          ? "This closing reading will end today's camp and stop live location tracking for it. The photo can only be replaced within 5 minutes of uploading it."
-          : "This closing reading will permanently end this trip's camp and lock the duty - no more visits, reading uploads, or team changes will be possible afterwards. The photo can only be replaced within 5 minutes of uploading it.",
-        secondsLeft: 5,
-      });
-    }
-  };
-
-  const triggerReadingFileUpload = (which: "from" | "to") => {
-    if (editingTripIndex === null || editingTripIndex === undefined) return;
-    const trip = (tripDaysByDuty[selectedDutyId] || [])[editingTripIndex];
-    if (!trip) return;
-
-    const hasImage = which === "from" ? !!trip.readingFromImage : !!trip.readingToImage;
-
-    if (isReadingLocked(trip.dutyDate, which, hasImage)) {
-      notify(
-        `The ${which === "from" ? "starting" : "closing"} reading photo for this day has already been uploaded and can no longer be changed. It could only be replaced within 5 minutes of the first upload.`,
-        "warning"
-      );
-      return;
-    }
-
-    const firstAt = readingLockRef.current[readingLockKey(trip.dutyDate, which)];
-    if (firstAt !== undefined || confirmedReadingUploadsRef.current.has(`${trip.dutyDate}|${which}`)) {
-      if (!confirmReadingUpload(trip.dutyDate, which, hasImage)) {
-        return;
-      }
-      saveModalScroll();
-      (which === "from" ? readingFromInputRef : readingToInputRef).current?.click();
-      return;
-    }
-
-    const dutyTypeLower = String(selectedDutyRow?.TripType || "").trim().toLowerCase();
-    const isDailyShuttle = dutyTypeLower === "daily shuttle";
-    const campAlreadyActive = !!campStatusByDuty[String(selectedDutyId)]?.active;
-
-    if (which === "from") {
-      const needsConfirm = isDailyShuttle || !campAlreadyActive;
-      if (!needsConfirm) {
-        if (!confirmReadingUpload(trip.dutyDate, "from", hasImage)) {
-          return;
-        }
-        saveModalScroll();
-        readingFromInputRef.current?.click();
-        return;
-      }
-
-      setReadingUploadConfirm({
-        open: true,
-        which: "from",
-        actionType: "file",
-        dutyDate: trip.dutyDate,
-        title: isDailyShuttle ? "Start today's camp?" : "Start this trip's camp?",
-        text: isDailyShuttle
-          ? "This opening reading will start today's camp and switch on live location tracking for it. The photo can only be replaced within 5 minutes of uploading it."
-          : "This opening reading will start the camp for this whole trip and switch on live location tracking for it. Later days' readings will not ask again. The photo can only be replaced within 5 minutes of uploading it.",
-        secondsLeft: 5,
-      });
-    } else {
-      const isSameDay =
-        !!selectedDutyRow?.DateFrom &&
-        !!selectedDutyRow?.DateTo &&
-        String(selectedDutyRow.DateFrom).slice(0, 10) === String(selectedDutyRow.DateTo).slice(0, 10);
-      const isSameDayRoundTrip = !isDailyShuttle && isSameDay;
-      const needsConfirm = isDailyShuttle || isSameDayRoundTrip;
-
-      if (!needsConfirm) {
-        if (!confirmReadingUpload(trip.dutyDate, "to", hasImage)) {
-          return;
-        }
-        saveModalScroll();
-        readingToInputRef.current?.click();
-        return;
-      }
-
-      setReadingUploadConfirm({
-        open: true,
-        which: "to",
-        actionType: "file",
         dutyDate: trip.dutyDate,
         title: isDailyShuttle ? "End today's camp?" : "End this trip's camp?",
         text: isDailyShuttle
@@ -1514,12 +1955,11 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
   const [readingUploadConfirm, setReadingUploadConfirm] = useState<{
     open: boolean;
     which: "from" | "to" | null;
-    actionType: "camera" | "file";
     dutyDate: string;
     title: string;
     text: string;
     secondsLeft: number;
-  }>({ open: false, which: null, actionType: "file", dutyDate: "", title: "", text: "", secondsLeft: 5 });
+  }>({ open: false, which: null, dutyDate: "", title: "", text: "", secondsLeft: 5 });
 
   useEffect(() => {
     if (!readingUploadConfirm.open || readingUploadConfirm.secondsLeft <= 0) return;
@@ -1530,20 +1970,15 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
   }, [readingUploadConfirm.open, readingUploadConfirm.secondsLeft]);
 
   const closeReadingUploadConfirm = () => {
-    setReadingUploadConfirm({ open: false, which: null, actionType: "file", dutyDate: "", title: "", text: "", secondsLeft: 5 });
+    setReadingUploadConfirm({ open: false, which: null, dutyDate: "", title: "", text: "", secondsLeft: 5 });
   };
 
   const confirmReadingUploadAction = () => {
-    const { which, dutyDate, actionType } = readingUploadConfirm;
+    const { which, dutyDate } = readingUploadConfirm;
     closeReadingUploadConfirm();
     if (!which) return;
     confirmedReadingUploadsRef.current.add(`${dutyDate}|${which}`);
-    readingUploadBypassRef.current[which] = true;
-    if (actionType === "camera") {
-      openCameraCapture({ type: which === "from" ? "readingFrom" : "readingTo" }, "environment");
-    } else {
-      (which === "from" ? readingFromInputRef : readingToInputRef).current?.click();
-    }
+    openCameraCapture({ type: which === "from" ? "readingFrom" : "readingTo" }, "environment");
   };
 
   const confirmCampAction = async () => {
@@ -2272,7 +2707,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     // when opening Edit (covers stale list or freshly saved visits).
     void loadVisitClients();
     if (row?.id) {
-      void fetchVisitDesignationsForDuties([String(row.id)]).then(({ byVisitId }) => {
+      void fetchVisitDesignationsForDuties([String(row.id)]).then(({ byVisitId, faceByVisitId }) => {
         const cache = readVisitDesigCache();
         setTripDaysByDuty((prev) => {
           const dutyTrips = prev[row.id];
@@ -2281,33 +2716,51 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           const nextTrips = dutyTrips.map((t) => {
             let tripChanged = false;
             const nextVisits = (t.visits || []).map((v, vIdx) => {
-              if (String(v.contactDesignation || "").trim()) return v;
               const vidKey = String(v.visit_Id ?? "");
-              const fromServer = vidKey && byVisitId[vidKey] !== undefined ? byVisitId[vidKey] : "";
-              const fromCache =
-                (vidKey && cache[`visit:${vidKey}`]) ||
-                cache[`slot:${row.id}:${t.dutyDate}:${vIdx}`] ||
-                "";
-              let resolved = String(fromServer || fromCache || "").trim();
-              if (!resolved && String(v.partyName || "").trim()) {
-                const pLower = String(v.partyName || "").trim().toLowerCase();
-                const vMob = String(v.mobile || "").replace(/\D/g, "");
-                const vPer = String(v.contactPerson || "").trim().toLowerCase();
-                const knownParty = visitClients.find(
-                  (c) => String(c.Client_Name || "").trim().toLowerCase() === pLower
-                );
-                if (knownParty?.Contact_Designation) {
-                  const kMob = String(knownParty.Mobile_Number || "").replace(/\D/g, "");
-                  const kPer = String(knownParty.Contact_Person || "").trim().toLowerCase();
-                  if ((vMob && kMob && vMob === kMob) || (vPer && kPer && vPer === kPer)) {
-                    resolved = String(knownParty.Contact_Designation).trim();
+              const faceMeta = vidKey ? faceByVisitId[vidKey] : undefined;
+              const patch: Partial<VisitItem> = {};
+
+              if (faceMeta && v.faceCount === undefined && faceMeta.faceCount !== null) {
+                patch.faceCount = faceMeta.faceCount;
+                patch.faceStatus = faceMeta.faceCount > 0 ? "ok" : "no_faces";
+                patch.faceMatchedEmpCodes = faceMeta.matchedEmpCodes;
+              } else if (faceMeta && v.faceCount === null && v.faceStatus === "idle" && faceMeta.faceCount !== null) {
+                patch.faceCount = faceMeta.faceCount;
+                patch.faceStatus = faceMeta.faceCount > 0 ? "ok" : "no_faces";
+                patch.faceMatchedEmpCodes = faceMeta.matchedEmpCodes;
+              }
+
+              if (!String(v.contactDesignation || "").trim()) {
+                const fromServer = vidKey && byVisitId[vidKey] !== undefined ? byVisitId[vidKey] : "";
+                const fromCache =
+                  (vidKey && cache[`visit:${vidKey}`]) ||
+                  cache[`slot:${row.id}:${t.dutyDate}:${vIdx}`] ||
+                  "";
+                let resolved = String(fromServer || fromCache || "").trim();
+                if (!resolved && String(v.partyName || "").trim()) {
+                  const pLower = String(v.partyName || "").trim().toLowerCase();
+                  const vMob = String(v.mobile || "").replace(/\D/g, "");
+                  const vPer = String(v.contactPerson || "").trim().toLowerCase();
+                  const knownParty = visitClients.find(
+                    (c) => String(c.Client_Name || "").trim().toLowerCase() === pLower
+                  );
+                  if (knownParty?.Contact_Designation) {
+                    const kMob = String(knownParty.Mobile_Number || "").replace(/\D/g, "");
+                    const kPer = String(knownParty.Contact_Person || "").trim().toLowerCase();
+                    if ((vMob && kMob && vMob === kMob) || (vPer && kPer && vPer === kPer)) {
+                      resolved = String(knownParty.Contact_Designation).trim();
+                    }
                   }
                 }
+                if (resolved) {
+                  patch.contactDesignation = resolved;
+                }
               }
-              if (!resolved) return v;
+
+              if (Object.keys(patch).length === 0) return v;
               tripChanged = true;
               anyTripChanged = true;
-              return { ...v, contactDesignation: resolved };
+              return { ...v, ...patch };
             });
             return tripChanged ? { ...t, visits: nextVisits } : t;
           });
@@ -2574,13 +3027,18 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
 
   const fetchVisitDesignationsForDuties = async (
     dutyIds: string[]
-  ): Promise<{ byVisitId: Record<string, string>; pending: boolean }> => {
+  ): Promise<{
+    byVisitId: Record<string, string>;
+    faceByVisitId: Record<string, { faceCount: number | null; matchedEmpCodes: string[] }>;
+    pending: boolean;
+  }> => {
     const cleanIds = Array.from(
       new Set((dutyIds || []).map((d) => String(d || "").trim()).filter(Boolean))
     );
     const byVisitId: Record<string, string> = {};
+    const faceByVisitId: Record<string, { faceCount: number | null; matchedEmpCodes: string[] }> = {};
     let pending = false;
-    if (cleanIds.length === 0) return { byVisitId, pending };
+    if (cleanIds.length === 0) return { byVisitId, faceByVisitId, pending };
 
     const ingestRows = (drows: any[]) => {
       if (!Array.isArray(drows)) return;
@@ -2590,6 +3048,20 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           byVisitId[id] = String(
             d?.Contact_Designation ?? d?.contact_Designation ?? ""
           ).trim();
+          const rawFc = d?.Detected_FaceCount ?? d?.detected_FaceCount;
+          const parsedFc =
+            rawFc !== undefined && rawFc !== null && rawFc !== "" && !Number.isNaN(Number(rawFc))
+              ? Number(rawFc)
+              : null;
+          const rawMatched = String(
+            d?.Face_Matched_EmpCodes ?? d?.face_Matched_EmpCodes ?? ""
+          ).trim();
+          const matchedList = rawMatched
+            ? rawMatched.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+          if (parsedFc !== null || matchedList.length > 0) {
+            faceByVisitId[id] = { faceCount: parsedFc, matchedEmpCodes: matchedList };
+          }
         }
       });
     };
@@ -2605,7 +3077,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           typeof bres.data === "string" ? JSON.parse(bres.data) : bres.data;
         if (bbody?.pending) pending = true;
         ingestRows(bbody?.visits);
-        return { byVisitId, pending };
+        return { byVisitId, faceByVisitId, pending };
       } catch (err: any) {
         if (err?.response?.status === 404) {
           bulkVisitContactsUnsupportedRef.current = true;
@@ -2636,13 +3108,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       }
     });
 
-    return { byVisitId, pending };
+    return { byVisitId, faceByVisitId, pending };
   };
 
   const applyDesignationsToTrips = (
     dutyId: string,
     trips: TripDayItem[],
-    byVisitId: Record<string, string>
+    byVisitId: Record<string, string>,
+    faceByVisitId?: Record<string, { faceCount: number | null; matchedEmpCodes: string[] }>
   ) => {
     const cache = readVisitDesigCache();
     let cacheMutated = false;
@@ -2650,6 +3123,14 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
     trips.forEach((t) => {
       (t.visits || []).forEach((v, vIdx) => {
         const vidKey = String(v.visit_Id ?? "").trim();
+        if (vidKey && faceByVisitId && faceByVisitId[vidKey]) {
+          const fm = faceByVisitId[vidKey];
+          if (fm.faceCount !== null) {
+            v.faceCount = fm.faceCount;
+            v.faceStatus = fm.faceCount > 0 ? "ok" : "no_faces";
+            v.faceMatchedEmpCodes = fm.matchedEmpCodes;
+          }
+        }
         const serverVal =
           vidKey && byVisitId[vidKey] !== undefined
             ? String(byVisitId[vidKey] || "").trim()
@@ -2700,8 +3181,8 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           (t.visits || []).some((v) => Number(v.visit_Id || 0) > 0)
         );
         if (hasVisits) {
-          const { byVisitId } = await fetchVisitDesignationsForDuties([String(dutyId)]);
-          applyDesignationsToTrips(String(dutyId), trips, byVisitId);
+          const { byVisitId, faceByVisitId } = await fetchVisitDesignationsForDuties([String(dutyId)]);
+          applyDesignationsToTrips(String(dutyId), trips, byVisitId, faceByVisitId);
         }
       } catch {
         // Designations unavailable - not a reason to fail the trip load.
@@ -2994,6 +3475,28 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           notify("Select at least one employee for every visit", "warning");
           return;
         }
+
+        const checkingFaceIdx = trip.visits.findIndex((v) => v.faceStatus === "checking");
+        if (checkingFaceIdx >= 0) {
+          notify(`Visit #${checkingFaceIdx + 1}: please wait while selfie faces are being checked`, "warning");
+          return;
+        }
+
+        for (let i = 0; i < trip.visits.length; i++) {
+          const v = trip.visits[i];
+          if (typeof v.faceCount === "number" && v.faceCount > 0) {
+            const maxAllowed = v.faceCount;
+            const selectedSet = new Set(v.empCodes || []);
+            if (selectedSet.size === 0 && empCode) selectedSet.add(empCode);
+            if (selectedSet.size > maxAllowed) {
+              notify(
+                `Visit #${i + 1}: only ${v.faceCount} face${v.faceCount === 1 ? "" : "s"} detected in selfie — select at most ${maxAllowed} employee${maxAllowed === 1 ? "" : "s"} or retake selfie`,
+                "warning"
+              );
+              return;
+            }
+          }
+        }
       }
 
       // Daily Shuttle never shows a manual Start/End Camp button on an
@@ -3159,7 +3662,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
           formData.append(`visits[${i}].visit_ToTime`, v.visitToTime);
           formData.append(`visits[${i}].projects`, (v.demoProjects || []).join(","));
           const savedEmpCodes = new Set(v.empCodes || []);
-          if (empCode) savedEmpCodes.add(empCode);
+          if (savedEmpCodes.size === 0 && empCode) savedEmpCodes.add(empCode);
           formData.append(`visits[${i}].emp_Codes`, Array.from(savedEmpCodes).join(","));
           formData.append(`visits[${i}].contact_Person`, v.contactPerson);
           formData.append(
@@ -3190,6 +3693,13 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
             formData.append(`visits[${i}].visit_Image`, v.visitSlipImage);
           } else if (typeof v.visitSlipImage === "string" && v.visitSlipImage.trim() !== "") {
             formData.append(`visits[${i}].visit_ImagePath`, v.visitSlipImage);
+          }
+
+          if (typeof v.faceCount === "number") {
+            formData.append(`visits[${i}].detected_FaceCount`, String(v.faceCount));
+          }
+          if (Array.isArray(v.faceMatchedEmpCodes) && v.faceMatchedEmpCodes.length > 0) {
+            formData.append(`visits[${i}].face_Matched_EmpCodes`, v.faceMatchedEmpCodes.join(","));
           }
 
           if (v.localTransportImage instanceof File) {
@@ -3690,9 +4200,9 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
       );
       if (dutyIdsWithVisits.length > 0) {
         try {
-          const { byVisitId } = await fetchVisitDesignationsForDuties(dutyIdsWithVisits);
+          const { byVisitId, faceByVisitId } = await fetchVisitDesignationsForDuties(dutyIdsWithVisits);
           dutyIdsWithVisits.forEach((id) => {
-            applyDesignationsToTrips(id, result[id] || [], byVisitId);
+            applyDesignationsToTrips(id, result[id] || [], byVisitId, faceByVisitId);
           });
         } catch {
           // Best effort - never block day trip rendering.
@@ -7752,7 +8262,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                         <div className="daylog-detail-row">
                                           <User size={14} color="#0284c7" />
                                           <strong style={{ color: "#475569" }}>Employees:</strong>
-                                          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                                          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
                                             {visit.empCodes.map((code: string) => {
                                               const known = formatEmployeeNames(selectedDutyRow?.empNames)
                                                 .find((e: any) => String(e.code).trim() === String(code).trim());
@@ -7762,6 +8272,16 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                                 </span>
                                               );
                                             })}
+                                            {visit.faceCount === 0 && (
+                                              <span className="visit-face-pill no-faces compact" title="No faces were detected in the visit selfie">
+                                                <AlertCircle size={11} /> No faces detected
+                                              </span>
+                                            )}
+                                            {typeof visit.faceCount === "number" && visit.faceCount > 0 && (
+                                              <span className="visit-face-pill ok compact" title={`${visit.faceCount} face(s) detected in selfie`}>
+                                                <CheckCircle2 size={11} /> {visit.faceCount} {visit.faceCount === 1 ? "face" : "faces"}
+                                              </span>
+                                            )}
                                           </div>
                                         </div>
                                       )}
@@ -8539,76 +9059,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                           amount of display:contents turns that into a row. */}
                       <div className="daytrip-grid-2">
 
-                          <input
-                            hidden
-                            ref={readingFromInputRef}
-                            type="file"
-                            accept="image/*"
-                            onClick={(e) => {
-                              if (readingUploadBypassRef.current.from) {
-                                readingUploadBypassRef.current.from = false;
-                                saveModalScroll();
-                                return;
-                              }
-                              e.preventDefault();
-                              triggerReadingFileUpload("from");
-                            }}
-                            onChange={(e) => {
-                              const file = e.target.files?.[0] || null;
-
-                              if (file && readingLockRef.current[readingLockKey(trip.dutyDate, "from")] === undefined) {
-                                readingLockRef.current[readingLockKey(trip.dutyDate, "from")] = Date.now();
-                              }
-
-                              updateTripDay(
-                                editingTripIndex!,
-                                "readingFromImage",
-                                file
-                              );
-
-                              if (tripModalMode === "add") {
-                                updateTripDay(
-                                  editingTripIndex!,
-                                  "readingTo",
-                                  trip.readingFrom
-                                );
-                              }
-                              restoreModalScroll();
-                              e.target.value = "";
-                            }}
-                          />
-
-                            <input
-                              hidden
-                              ref={readingToInputRef}
-                              type="file"
-                              accept="image/*"
-                              onClick={(e) => {
-                                if (readingUploadBypassRef.current.to) {
-                                  readingUploadBypassRef.current.to = false;
-                                  saveModalScroll();
-                                  return;
-                                }
-                                e.preventDefault();
-                                triggerReadingFileUpload("to");
-                              }}
-                              onChange={(e) => {
-                                const toFile = e.target.files?.[0] || null;
-
-                                if (toFile && readingLockRef.current[readingLockKey(trip.dutyDate, "to")] === undefined) {
-                                  readingLockRef.current[readingLockKey(trip.dutyDate, "to")] = Date.now();
-                                }
-
-                                updateTripDay(
-                                  editingTripIndex!,
-                                  "readingToImage",
-                                  toFile
-                                );
-                                restoreModalScroll();
-                                e.target.value = "";
-                              }}
-                            />
-
                         {/* START */}
                         <div className={`od-row ${hasReadingFromImage ? "has" : ""}`}>
                           <span className="od-key">
@@ -8656,8 +9106,8 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                   className="od-btn cam"
                                   title={
                                     hasReadingFromImage
-                                      ? "Retake - camera, or Browse for a file"
-                                      : "Take a photo, or Browse for a file"
+                                      ? "Retake start reading photo with camera"
+                                      : "Take start reading photo with camera"
                                   }
                                   onClick={() => triggerReadingCamera("from")}
                                 >
@@ -8714,8 +9164,8 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                     className="od-btn cam"
                                     title={
                                       hasReadingToImage
-                                        ? "Retake - camera, or Browse for a file"
-                                        : "Take a photo, or Browse for a file"
+                                        ? "Retake closing reading photo with camera"
+                                        : "Take closing reading photo with camera"
                                     }
                                     onClick={() => triggerReadingCamera("to")}
                                   >
@@ -8736,22 +9186,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                       {/* DISTANCE & FUEL - same row shape as the readings. */}
                       {tripModalMode === "edit" && (
                         <div className="daytrip-grid-2" style={{ marginTop: "8px" }}>
-                                <input
-                                  hidden
-                                  id="dt-fuel-file-input"
-                                  type="file"
-                                  accept="image/*"
-                                  onClick={() => { void saveModalScroll(); }}
-                                  onChange={(e) => {
-                                    updateTripDay(
-                                      editingTripIndex!,
-                                      "fuelImage",
-                                      e.target.files?.[0] || null
-                                    );
-                                    restoreModalScroll();
-                                    e.target.value = "";
-                                  }}
-                                />
 
                           {/* DISTANCE - calculated, so no buttons. */}
                           <div className="od-row static">
@@ -8807,8 +9241,8 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                   className="od-btn cam"
                                   title={
                                     trip.fuelImage
-                                      ? "Retake the bill - camera, or Browse for a file"
-                                      : "Photograph the bill, or Browse for a file"
+                                      ? "Retake fuel bill photo with camera"
+                                      : "Take fuel bill photo with camera"
                                   }
                                   onClick={() => openCameraCapture({ type: "fuel" }, "environment")}
                                 >
@@ -8900,23 +9334,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                     <Car size={12} /> Transport
                                   </span>
                                   <input
-                                    hidden
-                                    id={`dt-loc-trans-${visitIndex}`}
-                                    type="file"
-                                    accept="image/*"
-                                    onClick={() => saveModalScroll(`dt-visit-box-${visitIndex}`)}
-                                    onChange={(e) => {
-                                      updateTripVisit(
-                                        editingTripIndex!,
-                                        visitIndex,
-                                        "localTransportImage",
-                                        e.target.files?.[0] || null
-                                      );
-                                      restoreModalScroll();
-                                      e.target.value = "";
-                                    }}
-                                  />
-                                  <input
                                     className="od-val"
                                     type="number"
                                     inputMode="decimal"
@@ -8948,8 +9365,8 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                       className="od-btn cam"
                                       title={
                                         visit.localTransportImage
-                                          ? "Retake the bill - camera, or Browse for a file"
-                                          : "Photograph the bill, or Browse for a file"
+                                          ? "Retake transport bill photo with camera"
+                                          : "Take transport bill photo with camera"
                                       }
                                       onClick={() =>
                                         openCameraCapture({ type: "localTransport", visitIndex }, "environment")
@@ -8998,23 +9415,6 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                 picker as its value and the slip actions
                                 inside it. */}
 
-                                <input
-                                  hidden
-                                  id={`dt-visit-slip-${visitIndex}`}
-                                  type="file"
-                                  accept="image/*"
-                                  onClick={() => saveModalScroll(`dt-visit-box-${visitIndex}`)}
-                                  onChange={(e) => {
-                                    updateTripVisit(
-                                      editingTripIndex!,
-                                      visitIndex,
-                                      "visitSlipImage",
-                                      e.target.files?.[0] || null
-                                    );
-                                    restoreModalScroll();
-                                    e.target.value = "";
-                                  }}
-                                />
                             <div className={`od-row party ${visit.visitSlipImage ? "has" : ""}`}>
                               <span className="od-key">
                                 <Building2 size={12} /> Party
@@ -9049,7 +9449,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                       placeholder={
                                         visit.visitSlipImage
                                           ? "Select Client / Party"
-                                          : "Upload visit slip to unlock"
+                                          : "Take team selfie to unlock"
                                       }
                                       onClick={() => {
                                         if (!visit.visitSlipImage) return;
@@ -9206,17 +9606,86 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                   className="od-btn cam"
                                   title={
                                     visit.visitSlipImage
-                                      ? "Retake the slip - camera, or Browse for a file"
-                                      : "Photograph the visit slip, or Browse for a file"
+                                      ? "Retake team selfie with camera"
+                                      : "Take team selfie with camera"
                                   }
                                   onClick={() =>
-                                    openCameraCapture({ type: "visitSlip", visitIndex }, "environment")
+                                    openCameraCapture({ type: "visitSlip", visitIndex }, "user")
                                   }
                                 >
                                   <Camera size={14} />
                                 </button>
                               </span>
                             </div>
+
+                            {/* Selfie face-detection status badge */}
+                            {visit.visitSlipImage && visit.faceStatus && visit.faceStatus !== "idle" && (
+                              <div className={`visit-face-banner ${visit.faceStatus}`}>
+                                {visit.faceStatus === "checking" && (
+                                  <>
+                                    <Loader2 size={13} className="spin" />
+                                    <span>Detecting faces in selfie...</span>
+                                  </>
+                                )}
+                                {visit.faceStatus === "ok" && (
+                                  <>
+                                    <CheckCircle2 size={13} />
+                                    <span className="visit-face-banner-text">
+                                      <strong>
+                                        {visit.faceCount} {visit.faceCount === 1 ? "face" : "faces"} detected
+                                      </strong>
+                                      {visit.faceMatchedEmpCodes && visit.faceMatchedEmpCodes.length > 0
+                                        ? ` • Matched: ${visit.faceMatchedEmpCodes.join(", ")}`
+                                        : ` • Select up to ${visit.faceCount}`}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="visit-face-banner-btn"
+                                      onClick={() => openModifySelfieTeam(editingTripIndex!, visitIndex, visit)}
+                                    >
+                                      Modify
+                                    </button>
+                                  </>
+                                )}
+                                {visit.faceStatus === "no_faces" && (
+                                  <>
+                                    <AlertCircle size={13} />
+                                    <span className="visit-face-banner-text">
+                                      <strong>No faces detected</strong> — retake a team selfie or keep flagged
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="visit-face-banner-btn warn"
+                                      onClick={() => openCameraCapture({ type: "visitSlip", visitIndex }, "user")}
+                                    >
+                                      Retake
+                                    </button>
+                                  </>
+                                )}
+                                {visit.faceStatus === "error" && (
+                                  <>
+                                    <AlertCircle size={13} />
+                                    <span className="visit-face-banner-text">
+                                      Face check unavailable
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="visit-face-banner-btn"
+                                      onClick={() => {
+                                        const cached = lastRawSelfieRef.current[`${editingTripIndex}-${visitIndex}`];
+                                        if (cached) {
+                                          void analyzeVisitSelfie(cached.file, editingTripIndex!, visitIndex, cached.previewUrl);
+                                        } else {
+                                          openCameraCapture({ type: "visitSlip", visitIndex }, "user");
+                                        }
+                                      }}
+                                    >
+                                      Retry
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
 
 
                             {/* LOCATION - full width, like the party row:
@@ -9495,8 +9964,33 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                   nowIST().format("YYYY-MM-DD");
                                 const owner = String(visit.followUpBy || "").trim();
 
-                                const team = formatEmployeeNames(selectedDutyRow?.empNames)
+                                const dutyTeamList = formatEmployeeNames(selectedDutyRow?.empNames)
                                   .filter((emp: any) => emp.code !== empCode);
+                                const dutyCodeSet = new Set<string>([
+                                  ...(empCode ? [empCode] : []),
+                                  ...dutyTeamList.map((e: any) => String(e.code || "").trim()),
+                                ]);
+                                // Also surface any employee codes entered manually via the selfie confirmation modal
+                                const manualExtras = (visit.empCodes || [])
+                                  .filter((c: string) => c && !dutyCodeSet.has(c))
+                                  .map((c: string) => {
+                                    const found = team.find((e) => String(e.EmpCode).trim() === c);
+                                    return { code: c, name: found?.EmpName || c, isManual: true };
+                                  });
+                                const combinedTeam = [...dutyTeamList, ...manualExtras];
+                                const hasFaceCap =
+                                  visit.faceStatus === "ok" &&
+                                  typeof visit.faceCount === "number" &&
+                                  visit.faceCount > 0;
+                                const maxSelectable = hasFaceCap
+                                  ? (visit.faceCount as number)
+                                  : combinedTeam.length + (empCode ? 1 : 0);
+                                const currentSelectedSet = new Set<string>([
+                                  ...(visit.empCodes || []),
+                                  ...(empCode ? [empCode] : []),
+                                ]);
+                                const selectedCount = currentSelectedSet.size;
+                                const atFaceCap = hasFaceCap && selectedCount >= maxSelectable;
 
                                 const askFollowup = (code: string, name: string) => {
                                   if (!sameDay) {
@@ -9534,19 +10028,38 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                         </button>
                                       </div>
 
-                                      {team.map((emp: any) => {
+                                      {combinedTeam.map((emp: any) => {
                                         const isSelected = (visit.empCodes || []).includes(emp.code);
+                                        const blockedByCap = !isSelected && atFaceCap;
                                         return (
                                           <div
-                                            className={`emp-chip ${isSelected ? "on" : ""}`}
+                                            className={`emp-chip ${isSelected ? "on" : ""} ${blockedByCap ? "cap-locked" : ""}`}
                                             key={emp.code || emp.name}
                                           >
                                             <button
                                               type="button"
                                               className="emp-code"
-                                              title={emp.name}
+                                              title={
+                                                blockedByCap
+                                                  ? `Limit reached: ${visit.faceCount} face(s) detected in selfie`
+                                                  : emp.name
+                                              }
                                               onClick={() => {
                                                 const current = visit.empCodes || [];
+                                                if (!isSelected && hasFaceCap) {
+                                                  const nextSize = new Set([
+                                                    ...current,
+                                                    ...(empCode ? [empCode] : []),
+                                                    emp.code,
+                                                  ]).size;
+                                                  if (nextSize > maxSelectable) {
+                                                    notify(
+                                                      `Only ${visit.faceCount} face${visit.faceCount === 1 ? "" : "s"} detected in selfie — you can select at most ${maxSelectable} member${maxSelectable === 1 ? "" : "s"}. Unselect someone first or retake selfie.`,
+                                                      "warning"
+                                                    );
+                                                    return;
+                                                  }
+                                                }
                                                 const next = isSelected
                                                   ? current.filter((c: string) => c !== emp.code)
                                                   : [...current, emp.code];
@@ -9592,6 +10105,17 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                                         );
                                       })}
                                     </div>
+
+                                    {hasFaceCap && (
+                                      <div className="emp-owner-note face-cap-note">
+                                        <CheckCircle2 size={12} /> Selfie limit: {selectedCount} / {maxSelectable} selected
+                                      </div>
+                                    )}
+                                    {visit.faceStatus === "no_faces" && (
+                                      <div className="emp-owner-note face-warn-note">
+                                        <AlertCircle size={12} /> No faces detected in selfie
+                                      </div>
+                                    )}
 
                                     {owner && (
                                       <div className="emp-owner-note">
@@ -10409,7 +10933,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                         : activeCameraTarget?.type === "fuel"
                           ? "Fuel Bill Photo"
                           : activeCameraTarget?.type === "visitSlip"
-                            ? `Client Visit Slip #${(activeCameraTarget.visitIndex ?? 0) + 1}`
+                            ? `Visit #${(activeCameraTarget.visitIndex ?? 0) + 1} Team Selfie`
                             : "Local Transport Bill"}
                   </span>
                 </div>
@@ -10437,8 +10961,46 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                   <div className="guide-corner top-right" />
                   <div className="guide-corner bottom-left" />
                   <div className="guide-corner bottom-right" />
-                  <span className="guide-text">Align meter / receipt inside frame</span>
+                  <span className="guide-text">
+                    {activeCameraTarget?.type === "visitSlip"
+                      ? "Frame all visiting team members' faces clearly"
+                      : "Align meter / receipt inside frame"}
+                  </span>
                 </div>
+              </div>
+
+              {/* Live GPS status strip stamped onto photo */}
+              <div className={`onduty-camera-geo-strip ${cameraGeoStatus}`}>
+                <MapPin size={14} className="geo-strip-icon" />
+                <div className="geo-strip-text">
+                  {cameraGeoStatus === "fetching" && (
+                    <span>Fetching GPS location...</span>
+                  )}
+                  {cameraGeoStatus === "ready" && cameraGeoInfo && (
+                    <>
+                      <strong>{cameraGeoInfo.placeName || "GPS Locked"}</strong>
+                      <span>
+                        {" "}• {cameraGeoInfo.lat}, {cameraGeoInfo.lng}
+                        {cameraGeoInfo.accuracy > 0 ? ` (±${cameraGeoInfo.accuracy}m)` : ""}
+                      </span>
+                    </>
+                  )}
+                  {cameraGeoStatus === "error" && (
+                    <span>GPS unavailable — allow location permission to stamp coordinates</span>
+                  )}
+                  {cameraGeoStatus === "idle" && (
+                    <span>Preparing GPS location...</span>
+                  )}
+                </div>
+                {cameraGeoStatus === "error" && (
+                  <button
+                    type="button"
+                    className="geo-strip-retry"
+                    onClick={() => void startCameraGeoPrefetch()}
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
 
               {/* Controls */}
@@ -10447,6 +11009,7 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                   type="button"
                   className="onduty-cam-btn switch"
                   onClick={switchWebCamera}
+                  disabled={isCapturingPhoto}
                   title="Flip Camera"
                 >
                   <RotateCw size={18} />
@@ -10456,28 +11019,454 @@ const OnDuties: React.FC<OnDutiesProps> = ({ statusFilter }) => {
                 <button
                   type="button"
                   className="onduty-cam-btn capture"
-                  onClick={captureWebCameraPhoto}
+                  onClick={() => void captureWebCameraPhoto()}
+                  disabled={isCapturingPhoto}
                   title="Capture Photo"
                 >
                   <div className="capture-ring">
                     <div className="capture-inner" />
                   </div>
-                  <span>Capture</span>
+                  <span>{isCapturingPhoto ? "Stamping..." : "Capture"}</span>
                 </button>
 
                 <button
                   type="button"
-                  className="onduty-cam-btn browse"
-                  onClick={() => {
-                    if (activeCameraTarget) {
-                      triggerTargetFileInput(activeCameraTarget);
-                    }
-                  }}
-                  title="Browse File from Device"
+                  className="onduty-cam-btn cancel"
+                  onClick={closeWebCamera}
+                  title="Close Camera"
                 >
-                  <Upload size={18} />
-                  <span>Browse</span>
+                  <X size={18} />
+                  <span>Cancel</span>
                 </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+        {selfieConfirm?.open && createPortal(
+          <div className="selfie-confirm-backdrop" onClick={closeSelfieConfirm}>
+            <div className="selfie-confirm-card" onClick={(e) => e.stopPropagation()}>
+              <div className="selfie-confirm-header">
+                <div className="selfie-confirm-title">
+                  {selfieConfirm.faceCount === 0 ? (
+                    <AlertCircle size={18} color="#dc2626" />
+                  ) : (
+                    <CheckCircle2 size={18} color="#16a34a" />
+                  )}
+                  <span>
+                    {selfieConfirm.faceCount === 0
+                      ? `Visit #${selfieConfirm.visitIndex + 1}: No Faces Detected`
+                      : `Visit #${selfieConfirm.visitIndex + 1}: ${selfieConfirm.faceCount} ${selfieConfirm.faceCount === 1 ? "Face" : "Faces"} Detected`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="selfie-confirm-close"
+                  onClick={closeSelfieConfirm}
+                  title="Close"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="selfie-confirm-body">
+                {selfieConfirm.previewUrl && (
+                  <div className="selfie-confirm-preview-wrap">
+                    <img
+                      src={selfieConfirm.previewUrl}
+                      alt="Captured Visit Selfie"
+                      className="selfie-confirm-preview"
+                    />
+                    <span className={`selfie-confirm-count-badge ${selfieConfirm.faceCount === 0 ? "warn" : "ok"}`}>
+                      {selfieConfirm.faceCount === 0
+                        ? "0 faces detected"
+                        : `${selfieConfirm.faceCount} ${selfieConfirm.faceCount === 1 ? "face" : "faces"} detected`}
+                    </span>
+                  </div>
+                )}
+
+                {selfieConfirm.faceCount === 0 ? (
+                  <div className="selfie-confirm-warning-box">
+                    No human faces were detected in this selfie. You can <strong>Retake Selfie</strong> with the visiting team clearly visible, or keep this photo (it will be marked with a <strong>No faces detected</strong> badge for reviewers).
+                  </div>
+                ) : !selfieConfirm.modifyMode ? (
+                  <div className="selfie-confirm-summary">
+                    {(() => {
+                      const onDutyMatches = selfieConfirm.matchedEmployees.filter((m) => m.isOnDuty);
+                      const nonOnDutyMatches = selfieConfirm.matchedEmployees.filter((m) => !m.isOnDuty);
+                      const hasAnyRecognized = selfieConfirm.matchedEmployees.length > 0;
+                      return (
+                        <>
+                          <div className="selfie-confirm-subtitle">
+                            {hasAnyRecognized
+                              ? `Face Recognition Result (${selfieConfirm.faceCount} ${selfieConfirm.faceCount === 1 ? "face" : "faces"} detected):`
+                              : `${selfieConfirm.faceCount} ${selfieConfirm.faceCount === 1 ? "face" : "faces"} detected — no Face Attendance match found:`}
+                          </div>
+
+                          {onDutyMatches.length > 0 && (
+                            <div className="selfie-matched-list">
+                              {onDutyMatches.map((m) => (
+                                <div className="selfie-matched-chip" key={`od-${m.empCode}`}>
+                                  <Check size={13} />
+                                  <strong>{m.empCode}</strong>
+                                  <span>{m.empName}</span>
+                                  <span className="selfie-conf-tag">
+                                    On-Duty {m.confidence > 0 ? `• ${m.confidence}%` : ""}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {nonOnDutyMatches.length > 0 && (
+                            <div className="selfie-matched-list">
+                              {nonOnDutyMatches.map((m) => (
+                                <div className="selfie-matched-chip non-onduty" key={`nod-${m.empCode}`}>
+                                  <AlertCircle size={13} />
+                                  <strong>{m.empCode}</strong>
+                                  <span>{m.empName}</span>
+                                  <span className="selfie-non-onduty-tag">
+                                    Non On-Duty Employee{m.confidence > 0 ? ` • ${m.confidence}%` : ""}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {selfieConfirm.unmatchedFaceCount > 0 && (
+                            <div className="selfie-unmatched-note">
+                              <AlertCircle size={13} />
+                              <span>
+                                {selfieConfirm.unmatchedFaceCount} unrecognized {selfieConfirm.unmatchedFaceCount === 1 ? "face" : "faces"} (not enrolled in Face Attendance or external/client person).
+                              </span>
+                            </div>
+                          )}
+
+                          {selfieConfirm.selectedCodes.length > 0 &&
+                            selfieConfirm.selectedCodes.some((c) => !onDutyMatches.some((m) => m.empCode === c)) && (
+                              <div className="selfie-selected-review">
+                                <div className="selfie-roster-label">Selected for Visit ({selfieConfirm.selectedCodes.length}/{selfieConfirm.maxSelectable})</div>
+                                <div className="selfie-selected-pills">
+                                  {selfieConfirm.selectedCodes.map((code) => {
+                                    const rosterEmp = selfieConfirm.dutyRoster.find((r) => r.code === code);
+                                    const masterEmp = team.find((e) => String(e.EmpCode).trim() === code);
+                                    const nm = rosterEmp?.name || masterEmp?.EmpName || "";
+                                    return (
+                                      <span key={code} className="selfie-sel-pill">
+                                        <strong>{code}</strong>{nm ? ` - ${nm}` : ""}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                          <div className="selfie-confirm-hint">
+                            {selfieConfirm.selectedCodes.length > 0
+                              ? <>Verify the detected names above. Tap <strong>Confirm</strong> to proceed, or <strong>Modify / Manual</strong> to change or enter employee IDs manually (max {selfieConfirm.maxSelectable}).</>
+                              : <>No On-Duty employee was matched automatically. Tap <strong>Modify / Manual</strong> to select or enter visiting employee IDs (max {selfieConfirm.maxSelectable}).</>}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div className="selfie-confirm-picker">
+                    <div className="selfie-picker-head">
+                      <span>
+                        Select or enter up to <strong>{selfieConfirm.maxSelectable}</strong> employee{selfieConfirm.maxSelectable === 1 ? "" : "s"}
+                      </span>
+                      <span className="selfie-picker-counter">
+                        {selfieConfirm.selectedCodes.length} / {selfieConfirm.maxSelectable} selected
+                      </span>
+                    </div>
+
+                    {selfieConfirm.selectedCodes.length > 0 && (
+                      <div className="selfie-selected-pills">
+                        {selfieConfirm.selectedCodes.map((code) => {
+                          const rosterEmp = selfieConfirm.dutyRoster.find((r) => r.code === code);
+                          const masterEmp = team.find((e) => String(e.EmpCode).trim() === code);
+                          const matchInfo = selfieConfirm.matchedEmployees.find((m) => m.empCode === code);
+                          const labelName = rosterEmp?.name || masterEmp?.EmpName || matchInfo?.empName || "";
+                          return (
+                            <span key={code} className="selfie-sel-pill">
+                              <strong>{code}</strong>
+                              {labelName ? ` - ${labelName.split(" ")[0]}` : ""}
+                              <button
+                                type="button"
+                                className="selfie-sel-pill-x"
+                                title={`Remove ${code}`}
+                                onClick={() =>
+                                  setSelfieConfirm((prev) =>
+                                    prev
+                                      ? { ...prev, selectedCodes: prev.selectedCodes.filter((c) => c !== code) }
+                                      : prev
+                                  )
+                                }
+                              >
+                                <X size={11} />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {(() => {
+                      const q = (selfieConfirm.manualQuery || "").trim();
+                      const qLower = q.toLowerCase();
+                      const atLimit = selfieConfirm.selectedCodes.length >= selfieConfirm.maxSelectable;
+                      const suggestions = q
+                        ? team
+                            .filter((e) => {
+                              const ec = String(e.EmpCode || "").trim();
+                              const en = String(e.EmpName || "").trim();
+                              if (!ec || selfieConfirm.selectedCodes.includes(ec)) return false;
+                              return ec.toLowerCase().includes(qLower) || en.toLowerCase().includes(qLower);
+                            })
+                            .slice(0, 6)
+                        : [];
+
+                      const addManualCode = (rawCode: string) => {
+                        const cleanCode = rawCode.trim();
+                        if (!cleanCode) return;
+                        if (selfieConfirm.selectedCodes.includes(cleanCode)) {
+                          notify(`${cleanCode} is already selected`, "warning");
+                          return;
+                        }
+                        if (selfieConfirm.selectedCodes.length >= selfieConfirm.maxSelectable) {
+                          notify(
+                            `Limit reached (${selfieConfirm.maxSelectable}/${selfieConfirm.maxSelectable} faces). Remove a member above first before adding ${cleanCode}.`,
+                            "warning"
+                          );
+                          return;
+                        }
+                        setSelfieConfirm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                selectedCodes: [...prev.selectedCodes, cleanCode],
+                                manualQuery: "",
+                              }
+                            : prev
+                        );
+                      };
+
+                      return (
+                        <div className="selfie-manual-box">
+                          <label className="selfie-manual-label">Enter EmpCode or search employee name manually</label>
+                          <div className="selfie-manual-row">
+                            <input
+                              type="text"
+                              className="selfie-manual-input"
+                              value={selfieConfirm.manualQuery}
+                              placeholder={
+                                atLimit
+                                  ? `Max ${selfieConfirm.maxSelectable} reached — remove one above to add`
+                                  : "Type EmpCode or Name (e.g. 1645)..."
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSelfieConfirm((prev) => (prev ? { ...prev, manualQuery: val } : prev));
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  if (suggestions.length === 1) {
+                                    addManualCode(String(suggestions[0].EmpCode));
+                                  } else if (q) {
+                                    addManualCode(q);
+                                  }
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="selfie-manual-add-btn"
+                              disabled={!q}
+                              onClick={() => {
+                                const exact = team.find(
+                                  (e) => String(e.EmpCode || "").trim().toLowerCase() === qLower
+                                );
+                                if (exact) {
+                                  addManualCode(String(exact.EmpCode));
+                                } else if (suggestions.length === 1) {
+                                  addManualCode(String(suggestions[0].EmpCode));
+                                } else {
+                                  addManualCode(q);
+                                }
+                              }}
+                            >
+                              <Plus size={13} /> Add
+                            </button>
+                          </div>
+                          {suggestions.length > 0 && (
+                            <div className="selfie-manual-suggestions">
+                              {suggestions.map((emp) => {
+                                const ec = String(emp.EmpCode || "").trim();
+                                return (
+                                  <button
+                                    key={ec}
+                                    type="button"
+                                    className="selfie-manual-sug-item"
+                                    onClick={() => addManualCode(ec)}
+                                  >
+                                    <strong>{ec}</strong>
+                                    <span>{emp.EmpName || ""}</span>
+                                    <Plus size={12} />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    <div className="selfie-roster-label">On-Duty Team Members</div>
+                    <div className="selfie-emp-grid">
+                      {selfieConfirm.dutyRoster.map((emp) => {
+                        const isMe = emp.code === empCode;
+                        const isPicked = selfieConfirm.selectedCodes.includes(emp.code);
+                        const matchInfo = selfieConfirm.matchedEmployees.find((m) => m.empCode === emp.code);
+                        const atLimit = selfieConfirm.selectedCodes.length >= selfieConfirm.maxSelectable;
+
+                        return (
+                          <button
+                            key={emp.code}
+                            type="button"
+                            className={`selfie-emp-option ${isPicked ? "selected" : ""} ${!isPicked && atLimit ? "locked" : ""}`}
+                            onClick={() => {
+                              if (!isPicked && atLimit) {
+                                notify(
+                                  `Only ${selfieConfirm.faceCount} face${selfieConfirm.faceCount === 1 ? "" : "s"} detected — unselect someone first to pick ${emp.code}`,
+                                  "warning"
+                                );
+                                return;
+                              }
+                              setSelfieConfirm((prev) => {
+                                if (!prev) return prev;
+                                const next = isPicked
+                                  ? prev.selectedCodes.filter((c) => c !== emp.code)
+                                  : [...prev.selectedCodes, emp.code];
+                                return { ...prev, selectedCodes: next };
+                              });
+                            }}
+                          >
+                            <div className="selfie-emp-option-left">
+                              <span className="selfie-emp-check">
+                                {isPicked ? <Check size={12} /> : <Plus size={12} />}
+                              </span>
+                              <div className="selfie-emp-meta">
+                                <span className="selfie-emp-code">
+                                  {emp.code} {isMe ? "(You)" : ""}
+                                </span>
+                                <span className="selfie-emp-name">{emp.name}</span>
+                              </div>
+                            </div>
+                            {matchInfo && (
+                              <span className="selfie-ai-tag">
+                                AI {matchInfo.confidence > 0 ? `${matchInfo.confidence}%` : "Match"}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="selfie-confirm-footer">
+                <button
+                  type="button"
+                  className="selfie-btn retake"
+                  onClick={() => {
+                    const vIdx = selfieConfirm.visitIndex;
+                    closeSelfieConfirm();
+                    void openCameraCapture({ type: "visitSlip", visitIndex: vIdx }, "user");
+                  }}
+                >
+                  <Camera size={14} /> Retake
+                </button>
+
+                {selfieConfirm.faceCount === 0 ? (
+                  <button
+                    type="button"
+                    className="selfie-btn accept warn"
+                    onClick={closeSelfieConfirm}
+                  >
+                    Keep Photo Anyway
+                  </button>
+                ) : !selfieConfirm.modifyMode ? (
+                  <>
+                    <button
+                      type="button"
+                      className="selfie-btn modify"
+                      onClick={() =>
+                        setSelfieConfirm((prev) => (prev ? { ...prev, modifyMode: true } : prev))
+                      }
+                    >
+                      <Pencil size={14} /> Modify / Manual
+                    </button>
+                    <button
+                      type="button"
+                      className="selfie-btn accept"
+                      onClick={() => {
+                        if (selfieConfirm.selectedCodes.length === 0) {
+                          setSelfieConfirm((prev) => (prev ? { ...prev, modifyMode: true } : prev));
+                          notify("No On-Duty member matched automatically — please select or enter employee IDs", "warning");
+                          return;
+                        }
+                        const finalCodes = selfieConfirm.selectedCodes.slice(0, selfieConfirm.maxSelectable);
+                        const currentTrip = (tripDaysByDuty[selectedDutyId] || [])[selfieConfirm.tripIndex];
+                        const existingOwner = String(currentTrip?.visits?.[selfieConfirm.visitIndex]?.followUpBy || "").trim();
+                        updateTripVisitFields(selfieConfirm.tripIndex, selfieConfirm.visitIndex, {
+                          empCodes: finalCodes,
+                          ...(existingOwner && !finalCodes.includes(existingOwner) ? { followUpBy: "" } : {}),
+                        });
+                        closeSelfieConfirm();
+                        notify(`Confirmed ${finalCodes.length} visited member${finalCodes.length === 1 ? "" : "s"}`, "success");
+                      }}
+                    >
+                      <Check size={14} /> Confirm
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="selfie-btn modify"
+                      onClick={() =>
+                        setSelfieConfirm((prev) => (prev ? { ...prev, modifyMode: false } : prev))
+                      }
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="selfie-btn accept"
+                      onClick={() => {
+                        if (selfieConfirm.selectedCodes.length === 0) {
+                          notify("Select or enter at least one employee", "warning");
+                          return;
+                        }
+                        const finalCodes = selfieConfirm.selectedCodes.slice(0, selfieConfirm.maxSelectable);
+                        const currentTrip = (tripDaysByDuty[selectedDutyId] || [])[selfieConfirm.tripIndex];
+                        const existingOwner = String(currentTrip?.visits?.[selfieConfirm.visitIndex]?.followUpBy || "").trim();
+                        updateTripVisitFields(selfieConfirm.tripIndex, selfieConfirm.visitIndex, {
+                          empCodes: finalCodes,
+                          ...(existingOwner && !finalCodes.includes(existingOwner) ? { followUpBy: "" } : {}),
+                        });
+                        closeSelfieConfirm();
+                        notify(`Confirmed ${finalCodes.length} visited member${finalCodes.length === 1 ? "" : "s"}`, "success");
+                      }}
+                    >
+                      <Check size={14} /> Confirm ({selfieConfirm.selectedCodes.length}/{selfieConfirm.maxSelectable})
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>,

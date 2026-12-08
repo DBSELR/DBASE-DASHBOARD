@@ -477,9 +477,13 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
   //
   // Cards, Table and By Party were three ways of re-reading one list and
   // none of them was a job anyone came here to do.
-  const [section, setSection] = useState<"feedback" | "followups">("feedback");
+  const [section, setSection] = useState<"feedback" | "followups">(() =>
+    isFollowupAdmin || canPostFeedback ? "feedback" : "followups"
+  );
   const [fbTab, setFbTab] = useState<"pending" | "done">("pending");
-  const [fuTab, setFuTab] = useState<"pending" | "handling" | "left">("pending");
+  const [fuTab, setFuTab] = useState<"pending" | "handling" | "left">(() =>
+    isFollowupAdmin ? "pending" : "handling"
+  );
 
   // Which way a college's timeline runs. Newest first by default: the
   // current state of a party is what you open it for, the history is
@@ -1397,10 +1401,96 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
       });
   };
 
-  // Who sees the whole feed. Everyone else sees the visits they were
-  // on and the follow-ups they wrote - their own work, and nothing
-  // about how anyone else is working the same party.
+  // Who sees the whole feed. 1501 (isFollowupAdmin) always sees every
+  // visit and every follow-up; 1508 (canPostFeedback) sees every visit
+  // for feedback calls. Everyone else sees the visits they were on plus
+  // every visit of any college they are assigned to follow up ("Being
+  // followed up by").
   const seesEveryVisit = canPostFeedback || isFollowupAdmin;
+
+  /**
+   * True college-level ownership & status computed across ALL loaded visits
+   * before per-employee scoping. That way, even if an employee only sees
+   * their own visits on a shared college, we still know the real
+   * "Being followed up by" owner and whether the college is Handling/Left/Pending.
+   */
+  const collegeMetaByClient = useMemo(() => {
+    const byClient: Record<string, VisitTicket[]> = {};
+    tickets.forEach((v: any) => {
+      const k = String(v?.client_Name || "").trim().toLowerCase();
+      if (!k) return;
+      (byClient[k] = byClient[k] || []).push(v);
+    });
+
+    const meta: Record<
+      string,
+      {
+        owner: string;
+        ownerLabel: string;
+        isLeft: boolean;
+        state: "pending" | "handling" | "left";
+      }
+    > = {};
+
+    Object.keys(byClient).forEach((k) => {
+      const vs = byClient[k];
+      const owners = new Set<string>();
+      const peopleByCode: Record<string, string> = {};
+      let allLeft = vs.length > 0;
+
+      vs.forEach((v: any) => {
+        const vid = String(v?.visit_ID ?? v?.Visit_ID ?? 0);
+        const seededOwner = String(v?.FollowUp_By ?? v?.followUp_By ?? "").trim();
+        const resolvedOwner = String(followupBy[vid] ?? seededOwner).trim();
+        if (resolvedOwner) owners.add(resolvedOwner);
+
+        const rowLeft = Object.prototype.hasOwnProperty.call(leftSaved, vid)
+          ? leftSaved[vid] === "LEFT"
+          : String(v?.FollowUp_Status ?? v?.followUp_Status ?? "").toUpperCase() === "LEFT";
+        if (!rowLeft) allLeft = false;
+
+        String(v?.employees || "")
+          .split(",")
+          .forEach((emp: string) => {
+            const label = emp.trim();
+            if (!label) return;
+            const code = label.indexOf("-") > 0 ? label.slice(0, label.indexOf("-")).trim() : label;
+            if (code && !peopleByCode[code]) peopleByCode[code] = label;
+          });
+      });
+
+      const owner = owners.size === 1 ? Array.from(owners)[0] : "";
+      const ownerLabel = owner ? peopleByCode[owner] || owner : "";
+      const state: "pending" | "handling" | "left" = allLeft
+        ? "left"
+        : owner
+          ? "handling"
+          : "pending";
+
+      meta[k] = { owner, ownerLabel, isLeft: allLeft, state };
+    });
+
+    return meta;
+  }, [tickets, followupBy, leftSaved]);
+
+  const collegeMetaOf = (clientName?: string | null) => {
+    const k = String(clientName || "").trim().toLowerCase();
+    return k ? collegeMetaByClient[k] : undefined;
+  };
+
+  /**
+   * Who may add or edit follow-ups on a college:
+   * - 1501 (isFollowupAdmin): always has full access to every college.
+   * - The main "Being followed up by" employee assigned to this college.
+   * - Other employees: read-only + basic viewing/filtering options only.
+   */
+  const canAddFollowupForClient = (clientName?: string | null, fallbackVisits?: VisitTicket[]) => {
+    if (isFollowupAdmin) return true;
+    if (!currentEmpCode) return false;
+    const meta = collegeMetaOf(clientName);
+    const owner = meta?.owner || (fallbackVisits ? groupOwnerOf(fallbackVisits) : "");
+    return Boolean(owner) && owner === currentEmpCode;
+  };
 
   // Filter visits client-side by applied project and applied date range
   const displayedVisits = useMemo(() => {
@@ -1411,12 +1501,18 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
     // here is what keeps those honest for the person reading them.
     if (!seesEveryVisit) {
       list = list
-        .filter((v: any) => wasOnVisit(v, currentEmpCode))
-        // ...and only the follow-ups they recorded. Done here rather
-        // than at each of the three places follow-ups are parsed, so
-        // the timeline, the counts and the history cannot disagree
-        // about what this person is allowed to see.
+        .filter((v: any) => {
+          if (wasOnVisit(v, currentEmpCode)) return true;
+          const k = String(v?.client_Name || "").trim().toLowerCase();
+          return Boolean(currentEmpCode) && collegeMetaByClient[k]?.owner === currentEmpCode;
+        })
+        // For colleges this person owns, keep the full follow-up history;
+        // for other colleges, only keep the follow-ups they recorded.
         .map((v: any) => {
+          const k = String(v?.client_Name || "").trim().toLowerCase();
+          if (Boolean(currentEmpCode) && collegeMetaByClient[k]?.owner === currentEmpCode) {
+            return v;
+          }
           const all = followupsOf(v);
           if (all.length === 0) return v;
           const ours = all.filter(
@@ -1474,7 +1570,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
 
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tickets, appliedProjectId, projects, appliedFromDate, appliedToDate, defaultFromDate, defaultToDate, currentEmpCode, seesEveryVisit]);
+  }, [tickets, appliedProjectId, projects, appliedFromDate, appliedToDate, defaultFromDate, defaultToDate, currentEmpCode, seesEveryVisit, collegeMetaByClient]);
 
   // Filtered visits by client search
   const filteredVisits = useMemo(() => {
@@ -2174,6 +2270,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
 
     const states: Record<string, "pending" | "handling" | "left"> = {};
     Object.keys(byClient).forEach((k) => {
+      if (collegeMetaByClient[k]) {
+        states[k] = collegeMetaByClient[k].state;
+        return;
+      }
       const vs = byClient[k];
       if (vs.length > 0 && vs.every((v) => isLeft(v))) states[k] = "left";
       else if (groupOwnerOf(vs)) states[k] = "handling";
@@ -2181,7 +2281,21 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
     });
     return states;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filteredVisits, leftSaved, followupBy]);
+  }, [filteredVisits, leftSaved, followupBy, collegeMetaByClient]);
+
+  const myAssignedCollegeCount = useMemo(() => {
+    if (!currentEmpCode) return 0;
+    const assigned = new Set<string>();
+    filteredVisits.forEach((v: any) => {
+      const k = String(v?.client_Name || "").trim().toLowerCase();
+      if (!k) return;
+      const meta = collegeMetaByClient[k];
+      if (meta && !meta.isLeft && meta.owner === currentEmpCode) {
+        assigned.add(k);
+      }
+    });
+    return assigned.size;
+  }, [filteredVisits, collegeMetaByClient, currentEmpCode]);
 
   const inState = (want: "pending" | "handling" | "left") =>
     filteredVisits.filter(
@@ -2707,6 +2821,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
       // saving a March chase cannot overwrite the January entry.
       Feedback_ID: row.editingId ?? null,
       Visit_ID: visitId,
+      CreatedBy: currentEmpCode || null,
       CoursesList: row.courses.join(", "),
       ClientRemarks: row.clientRemarks || null,
       FollowupDate: row.followupDate ? moment(row.followupDate).format("YYYY-MM-DD") : null,
@@ -2780,6 +2895,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
           nextFollowupDate: row.nextFollowupDate,
           nextVisitDate: row.nextVisitDate,
           clientRemarks: row.clientRemarks,
+          createdBy: currentEmpCode || undefined,
           courses: row.courses,
           courseData: row.courseData,
         };
@@ -2991,22 +3107,28 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                         </span>
                       )}
                     </button>
-                    {isFollowupAdmin && (
-                      <button
-                        type="button"
-                        className={`visit-view-btn ${section === "followups" ? "active" : ""}`}
-                        onClick={() => setSection("followups")}
-                        title="The chasing that comes after a visit"
-                      >
-                        <UserCheck size={13} />
-                        <span>Followups</span>
-                        {fuPendingVisits.length > 0 && (
+                    <button
+                      type="button"
+                      className={`visit-view-btn ${section === "followups" ? "active" : ""}`}
+                      onClick={() => setSection("followups")}
+                      title="The chasing that comes after a visit"
+                    >
+                      <UserCheck size={13} />
+                      <span>Followups</span>
+                      {isFollowupAdmin ? (
+                        fuPendingVisits.length > 0 && (
                           <span className="visit-view-count" title="Colleges with nobody on them yet">
                             {collegeCount(fuPendingVisits)}
                           </span>
-                        )}
-                      </button>
-                    )}
+                        )
+                      ) : (
+                        myAssignedCollegeCount > 0 && (
+                          <span className="visit-view-count" title="Colleges assigned to you for follow-up">
+                            {myAssignedCollegeCount}
+                          </span>
+                        )
+                      )}
+                    </button>
                   </div>
 
                   <div className="visit-subtabs">
@@ -3544,6 +3666,14 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                   // history simply missing.
                   const allClientVisits = grouped ? allVisitsOfClient(group.client) : group.visits;
                   const collegeVisits = allClientVisits.length > 0 ? allClientVisits : group.visits;
+                  const collegeMeta = collegeMetaOf(group.client);
+                  const collegeOwner = collegeMeta?.owner || groupOwnerOf(collegeVisits);
+                  const collegeOwnerLabel =
+                    collegeMeta?.ownerLabel ||
+                    visitorsOf(collegeVisits).find((pp) => pp.code === collegeOwner)?.label ||
+                    collegeOwner;
+                  const canAddCollegeFollowup =
+                    isFollowupAdmin || (Boolean(collegeOwner) && collegeOwner === currentEmpCode);
 
                   return (
                     <div
@@ -3557,7 +3687,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                       const gKey = `grp:${group.client}`;
                       // The whole college, not the tab's slice of it.
                       const allOfIt = collegeVisits;
-                      const gLeft = allOfIt.length > 0 && allOfIt.every((gv) => isLeft(gv));
+                      const gLeft =
+                        collegeMeta !== undefined
+                          ? collegeMeta.isLeft
+                          : allOfIt.length > 0 && allOfIt.every((gv) => isLeft(gv));
                       const gBusy = !!leftSaving[gKey];
                       const gErr = leftError[gKey];
                       const gDrafting = Object.prototype.hasOwnProperty.call(leftDraft, gKey);
@@ -3653,17 +3786,47 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                           );
                         })()}
 
-                        {/* Who is chasing this college. The list is the
-                            people who have actually been there - picking
-                            a follow-up owner from the whole employee
-                            table would let you assign a college to
-                            somebody who has never met them. */}
+                        {/* Who is chasing this college. 1501 (isFollowupAdmin)
+                            can assign/reassign anyone who has visited; other
+                            employees see a read-only indicator of who is
+                            currently following up the college. */}
                         {(() => {
                           const whole = collegeVisits;
-                          const owner = groupOwnerOf(whole);
+                          const owner = collegeOwner;
                           const people = visitorsOf(whole);
+                          const ownerFullLabel =
+                            collegeOwnerLabel ||
+                            people.find((pp) => pp.code === owner)?.label ||
+                            owner;
+                          const ownerShort = owner
+                            ? ownerFullLabel
+                                .split("-")
+                                .slice(1)
+                                .join("-")
+                                .trim()
+                                .split(" ")[0] || owner
+                            : "";
                           const busy = !!followupBySaving[`grp:${group.client}`];
-                          const openList = assignFor === group.client;
+                          const openList = isFollowupAdmin && assignFor === group.client;
+
+                          if (!isFollowupAdmin) {
+                            return (
+                              <div className="assign-wrap">
+                                <span
+                                  className={`assign-btn readonly ${owner ? "on" : ""}`}
+                                  title={
+                                    owner
+                                      ? `Being followed up by ${ownerFullLabel}`
+                                      : "No follow-up owner assigned yet"
+                                  }
+                                >
+                                  <UserCheck size={11} />
+                                  <span>{owner ? ownerShort : "Unassigned"}</span>
+                                </span>
+                              </div>
+                            );
+                          }
+
                           return (
                             <div className="assign-wrap">
                               <button
@@ -3680,9 +3843,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                 }}
                                 title={
                                   owner
-                                    ? `Being followed up by ${
-                                        people.find((pp) => pp.code === owner)?.label || owner
-                                      }`
+                                    ? `Being followed up by ${ownerFullLabel}`
                                     : "Put someone on this college"
                                 }
                               >
@@ -3691,15 +3852,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                   {busy
                                     ? "Saving..."
                                     : owner
-                                      ? // The name if we have it, since a bare
-                                        // code answers "who" only for someone
-                                        // who already knows the codes.
-                                        (people.find((pp) => pp.code === owner)?.label || owner)
-                                          .split("-")
-                                          .slice(1)
-                                          .join("-")
-                                          .trim()
-                                          .split(" ")[0] || owner
+                                      ? ownerShort
                                       : "Assign"}
                                 </span>
                               </button>
@@ -3766,39 +3919,45 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                           );
                         })()}
 
-                        {/* Not chasing this college. Asked once, here,
-                            because it is a decision about the party -
-                            thirteen identical chips down the timeline
-                            were thirteen ways to say the same thing. */}
-                        {gLeft ? (
-                          <button
-                            type="button"
-                            className="visit-left-undo"
-                            disabled={gBusy}
-                            onClick={() => saveGroupFollowupStatus(group.client, allOfIt, false)}
-                          >
+                        {/* Ignore / Put back is an admin (1501) decision about
+                            the college. Other employees see a read-only label
+                            only when viewing an already-ignored college. */}
+                        {isFollowupAdmin ? (
+                          gLeft ? (
+                            <button
+                              type="button"
+                              className="visit-left-undo"
+                              disabled={gBusy}
+                              onClick={() => saveGroupFollowupStatus(group.client, allOfIt, false)}
+                            >
+                              <Lock size={11} />
+                              <span>{gBusy ? "Saving..." : "Ignored - put back"}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className={`employee-chip visit-meta-chip emp-not-needed ${gDrafting ? "open" : ""}`}
+                              disabled={gBusy}
+                              onClick={() =>
+                                setLeftDraft((prev) => {
+                                  const next = { ...prev };
+                                  if (Object.prototype.hasOwnProperty.call(next, gKey)) delete next[gKey];
+                                  else next[gKey] = "";
+                                  return next;
+                                })
+                              }
+                              title={gDrafting ? "Cancel" : "Leave this college out - no follow-up needed"}
+                            >
+                              <X size={10} />
+                              <span>Ignore</span>
+                            </button>
+                          )
+                        ) : gLeft ? (
+                          <span className="visit-left-readonly" title="Marked as no follow-up needed">
                             <Lock size={11} />
-                            <span>{gBusy ? "Saving..." : "Ignored - put back"}</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className={`employee-chip visit-meta-chip emp-not-needed ${gDrafting ? "open" : ""}`}
-                            disabled={gBusy}
-                            onClick={() =>
-                              setLeftDraft((prev) => {
-                                const next = { ...prev };
-                                if (Object.prototype.hasOwnProperty.call(next, gKey)) delete next[gKey];
-                                else next[gKey] = "";
-                                return next;
-                              })
-                            }
-                            title={gDrafting ? "Cancel" : "Leave this college out - no follow-up needed"}
-                          >
-                            <X size={10} />
-                            <span>Ignore</span>
-                          </button>
-                        )}
+                            <span>Ignored</span>
+                          </span>
+                        ) : null}
 
                         <button
                           type="button"
@@ -3814,7 +3973,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                         </button>
                       </div>
 
-                      {gDrafting && !gLeft && (
+                      {isFollowupAdmin && gDrafting && !gLeft && (
                         <div className="visit-party-reason">
                           <div className={`visit-call-inline-field ${gBusy ? "busy" : ""}`}>
                             <X size={13} className="visit-call-inline-icon" />
@@ -3857,24 +4016,34 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                     {/* The one thing you come here to DO, and the form
                         it opens, both above the timeline - not inside it,
                         where the scroll box would carry them off as soon
-                        as the history was longer than the screen. */}
+                        as the history was longer than the screen.
+                        +Add follow-up is shown ONLY to 1501 or the main
+                        "Being followed up by" employee for this college. */}
                     {grouped && !folded && (() => {
                       const aKey = getVisitKey(newestVisitOf(collegeVisits));
                       const open = getRowFeedback(aKey).draftOpen;
                       return (
                         <div className="ct-add-row">
-                          <button
-                            type="button"
-                            className="ct-add"
-                            onClick={() => {
-                              setOpenFeedback((p) => ({ ...p, [aKey]: true }));
-                              openDraft(aKey);
-                            }}
-                            disabled={open}
-                          >
-                            <Plus size={13} />
-                            <span>{open ? "Writing a follow-up" : "Add follow-up"}</span>
-                          </button>
+                          {canAddCollegeFollowup ? (
+                            <button
+                              type="button"
+                              className="ct-add"
+                              onClick={() => {
+                                setOpenFeedback((p) => ({ ...p, [aKey]: true }));
+                                openDraft(aKey);
+                              }}
+                              disabled={open}
+                            >
+                              <Plus size={13} />
+                              <span>{open ? "Writing a follow-up" : "Add follow-up"}</span>
+                            </button>
+                          ) : (
+                            <span className="ct-owner-note">
+                              {collegeOwner
+                                ? `Being followed up by ${collegeOwnerLabel}`
+                                : "Awaiting follow-up assignment"}
+                            </span>
+                          )}
 
                           <button
                             type="button"
@@ -3906,7 +4075,8 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                         the editor is open. */}
                     {!folded &&
                       (!grouped ||
-                        getRowFeedback(getVisitKey(newestVisitOf(collegeVisits))).draftOpen) && (
+                        (canAddCollegeFollowup &&
+                          getRowFeedback(getVisitKey(newestVisitOf(collegeVisits))).draftOpen)) && (
                     <div className="visit-party-visits">
                     {(grouped
                       ? [newestVisitOf(collegeVisits)].filter(Boolean)
@@ -4042,9 +4212,8 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                 const vid = String(Number(item?.visit_ID || item?.Visit_ID || 0));
                                 const owner = followupBy[vid] ?? "";
                                 const isOwner = Boolean(code) && owner === code;
-                                // Unowned: anyone on the duty can pick it up.
-                                // Owned: only the owner can hand it on.
-                                const canChange = isFollowupAdmin || !owner || owner === currentEmpCode;
+                                // Only 1501 (isFollowupAdmin) may change the follow-up owner.
+                                const canChange = isFollowupAdmin;
                                 return (
                                   <button
                                     type="button"
@@ -4054,7 +4223,9 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                     onClick={() => setVisitFollowupBy(item, code)}
                                     title={
                                       !canChange
-                                        ? "Only the person following this up can reassign it"
+                                        ? isOwner
+                                          ? `Being followed up by ${emp.trim()}`
+                                          : emp.trim()
                                         : isOwner
                                         ? "Following up - click to clear"
                                         : `Make ${emp.trim()} the follow-up owner`
@@ -4071,7 +4242,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                   that takes the visit out of the list.
                                   Followups only: Feedback has nobody to
                                   assign. */}
-                              {viewMode === "followups" && !isLeft(item) && (() => {
+                              {viewMode === "followups" && isFollowupAdmin && !isLeft(item) && (() => {
                                 const vId = Number(item?.visit_ID ?? item?.Visit_ID ?? 0);
                                 const vKey = String(vId);
                                 const drafting = Object.prototype.hasOwnProperty.call(leftDraft, vKey);
@@ -4183,14 +4354,16 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                     {detail.note}
                                   </span>
                                 )}
-                                <button
-                                  type="button"
-                                  className="visit-left-undo"
-                                  disabled={busy || !vId}
-                                  onClick={() => saveFollowupStatus(vId, false)}
-                                >
-                                  {busy ? "Saving..." : "Put back"}
-                                </button>
+                                {isFollowupAdmin && (
+                                  <button
+                                    type="button"
+                                    className="visit-left-undo"
+                                    disabled={busy || !vId}
+                                    onClick={() => saveFollowupStatus(vId, false)}
+                                  >
+                                    {busy ? "Saving..." : "Put back"}
+                                  </button>
+                                )}
                                 {err && <span className="visit-left-error">{err}</span>}
                               </div>
                             );
@@ -4345,17 +4518,24 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                               on screen twice. */}
                           {viewMode !== "pending" && historyFollowups.length > 0 && (
                             <div className="visit-followup-history">
-                              {historyFollowups.map((f: any, fi: number) => (
+                              {historyFollowups.map((f: any, fi: number) => {
+                                const canEditThis =
+                                  isEditableToday(f) &&
+                                  canAddCollegeFollowup &&
+                                  (isFollowupAdmin || !f.createdBy || f.createdBy === currentEmpCode);
+                                return (
                                 <button
                                   type="button"
                                   key={f.feedbackId || fi}
-                                  className={`visit-followup-row ${isEditableToday(f) ? "" : "locked"}`}
-                                  onClick={() => openDraft(f.ownerVisitKey || visitKey, f)}
-                                  disabled={!isEditableToday(f)}
+                                  className={`visit-followup-row ${canEditThis ? "" : "locked"}`}
+                                  onClick={() => canEditThis && openDraft(f.ownerVisitKey || visitKey, f)}
+                                  disabled={!canEditThis}
                                   title={
-                                    isEditableToday(f)
+                                    canEditThis
                                       ? "Reopen this follow-up"
-                                      : "Recorded on an earlier day - add a new follow-up instead"
+                                      : !canAddCollegeFollowup
+                                        ? "Only the assigned follow-up employee can edit follow-ups"
+                                        : "Recorded on an earlier day - add a new follow-up instead"
                                   }
                                 >
                                   <span className="visit-followup-date">
@@ -4394,13 +4574,14 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                       f.nextVisitDate ? `next visit ${moment(f.nextVisitDate).format("DD/MM/YY")}` : "",
                                     ].filter(Boolean).join(" · ")}
                                   </span>
-                                  {isEditableToday(f) ? (
+                                  {canEditThis ? (
                                     <Edit3 size={12} className="visit-followup-edit" />
                                   ) : (
                                     <Lock size={11} className="visit-followup-lock" />
                                   )}
                                 </button>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
 
@@ -4444,7 +4625,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                     </button>
                                   ))}
 
-                                  {viewMode !== "pending" && (
+                                  {viewMode !== "pending" && canAddCollegeFollowup && (
                                     <button
                                       type="button"
                                       className="visit-followup-add"
@@ -4822,8 +5003,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                         const code = empCodeOf(emp);
                                         const owner = followupBy[vKey] ?? "";
                                         const isOwner = Boolean(code) && owner === code;
-                                        const canChange =
-                                          isFollowupAdmin || !owner || owner === currentEmpCode;
+                                        const canChange = isFollowupAdmin;
                                         return (
                                           <button
                                             type="button"
@@ -4833,7 +5013,9 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                             onClick={() => setVisitFollowupBy(v, code)}
                                             title={
                                               !canChange
-                                                ? "Only the person following this up can reassign it"
+                                                ? isOwner
+                                                  ? `Being followed up by ${emp.trim()}`
+                                                  : emp.trim()
                                                 : isOwner
                                                 ? "Following up - click to clear"
                                                 : `Make ${emp.trim()} the follow-up owner`
@@ -4875,7 +5057,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                           }
 
                           const f = ev.followup;
-                          const editable = isEditableToday(f);
+                          const editable =
+                            isEditableToday(f) &&
+                            canAddCollegeFollowup &&
+                            (isFollowupAdmin || !f.createdBy || f.createdBy === currentEmpCode);
                           return (
                             <div className="ct-item ct-fu" key={`f${f.feedbackId || ei}`}>
                               <span className="ct-dot" />
@@ -4883,11 +5068,13 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                 type="button"
                                 className={`ct-body ct-fu-btn ${editable ? "" : "locked"}`}
                                 disabled={!editable}
-                                onClick={() => openDraft(ev.visitKey, f)}
+                                onClick={() => editable && openDraft(ev.visitKey, f)}
                                 title={
                                   editable
                                     ? "Reopen this follow-up"
-                                    : "Recorded on an earlier day - add a new follow-up instead"
+                                    : !canAddCollegeFollowup
+                                      ? "Only the assigned follow-up employee can edit follow-ups"
+                                      : "Recorded on an earlier day - add a new follow-up instead"
                                 }
                               >
                                 <div className="ct-head">
@@ -4949,7 +5136,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                     <p style={{ margin: 0, fontSize: "13px", fontWeight: 600 }}>
                       No visits loaded.
                     </p>
-                  ) : section === "feedback" || !isFollowupAdmin ? (
+                  ) : section === "feedback" ? (
                     /* An empty tab means one of two very different things,
                        and saying "no records" for both is how a finished
                        list gets mistaken for a broken one. */
@@ -4961,9 +5148,11 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                   ) : viewMode === "followups" ? (
                     <p style={{ margin: 0, fontSize: "13px", fontWeight: 600 }}>
                       {fuTab === "pending"
-                        ? "Every visit has somebody on it."
+                        ? "Every college has somebody on it."
                         : fuTab === "handling"
-                          ? "No visit has a follow-up owner yet."
+                          ? isFollowupAdmin
+                            ? "No college has a follow-up owner yet."
+                            : "No colleges are being followed up in your list yet."
                           : "Nothing has been written off."}
                     </p>
                   ) : (
@@ -5065,17 +5254,25 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                             {/* Follow-ups already recorded - click one to reopen it. */}
                             {rowFeedback.followups.length > 0 && (
                               <div className="visit-followup-history">
-                                {rowFeedback.followups.map((f, fi) => (
+                                {rowFeedback.followups.map((f, fi) => {
+                                  const canAddRow = canAddFollowupForClient(item.client_Name);
+                                  const canEditRow =
+                                    isEditableToday(f) &&
+                                    canAddRow &&
+                                    (isFollowupAdmin || !f.createdBy || f.createdBy === currentEmpCode);
+                                  return (
                                   <button
                                     type="button"
                                     key={f.feedbackId || fi}
-                                    className={`visit-followup-row ${isEditableToday(f) ? "" : "locked"}`}
-                                    onClick={() => openDraft(visitKey, f)}
-                                    disabled={!isEditableToday(f)}
+                                    className={`visit-followup-row ${canEditRow ? "" : "locked"}`}
+                                    onClick={() => canEditRow && openDraft(visitKey, f)}
+                                    disabled={!canEditRow}
                                     title={
-                                      isEditableToday(f)
+                                      canEditRow
                                         ? "Reopen this follow-up"
-                                        : "Recorded on an earlier day - add a new follow-up instead"
+                                        : !canAddRow
+                                          ? "Only the assigned follow-up employee can edit follow-ups"
+                                          : "Recorded on an earlier day - add a new follow-up instead"
                                     }
                                   >
                                     <span className="visit-followup-date">
@@ -5098,13 +5295,14 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                         f.nextVisitDate ? `next visit ${moment(f.nextVisitDate).format("DD/MM/YY")}` : "",
                                       ].filter(Boolean).join(" · ")}
                                     </span>
-                                    {isEditableToday(f) ? (
+                                    {canEditRow ? (
                                       <Edit3 size={12} className="visit-followup-edit" />
                                     ) : (
                                       <Lock size={11} className="visit-followup-lock" />
                                     )}
                                   </button>
-                                ))}
+                                  );
+                                })}
                               </div>
                             )}
 
@@ -5144,7 +5342,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                       </button>
                                     ))}
 
-                                    {section === "followups" && (
+                                    {section === "followups" && canAddFollowupForClient(item.client_Name) && (
                                       <button
                                         type="button"
                                         className="visit-followup-add"

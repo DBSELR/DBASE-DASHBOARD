@@ -227,7 +227,7 @@ const App: React.FC = () => {
                   <Route exact path="/clientdetails" component={ClientDetails} />
                   <Route exact path="/office-client-docs" component={OfficeClientDocs} />
                   <Route exact path="/camera" component={CameraPage} />
-                  <Route exact path="/dashboard" component={TicketsDashboard} />
+                  {/* <Route exact path="/dashboard" component={TicketsDashboard} /> */}
                   <Route exact path="/policies" component={Policies} />
                   <Route exact path="/polices" component={Policies} />
                   <Route path="/tickets" exact component={Tickets} />
