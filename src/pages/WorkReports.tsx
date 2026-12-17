@@ -262,6 +262,10 @@ const WorkReports: React.FC = () => {
 
   // Activity Queue & Submission Loader States
   const [queuedActivities, setQueuedActivities] = useState<QueuedActivity[]>([]);
+  const [ticketClientMap, setTicketClientMap] = useState<Record<string, { clientName: string; clientId?: number }>>({});
+  const ticketClientMapRef = useRef<Record<string, { clientName: string; clientId?: number }>>({});
+  const [isResolvingTicketClients, setIsResolvingTicketClients] = useState(false);
+  const manuallyEditedClientIdsRef = useRef<Set<string>>(new Set());
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
   const pendingSubmitActionRef = useRef<"manual" | "queue">("manual");
@@ -286,6 +290,155 @@ const WorkReports: React.FC = () => {
     }, 4200);
   };
 
+  const normalizeClientKey = (val: string) =>
+    val.trim().toLowerCase().replace(/\s+/g, " ");
+
+  const normalizeClientAlphaNum = (val: string) =>
+    val.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+  const stripClientParens = (val: string) =>
+    normalizeClientAlphaNum(val.replace(/\([^)]*\)/g, " "));
+
+  const findExactClientMatch = (
+    rawName: string | undefined,
+    clientList: { id: number; name: string }[]
+  ): { id: number; name: string } | undefined => {
+    if (!rawName || !rawName.trim() || clientList.length === 0) return undefined;
+
+    const targetNorm = normalizeClientKey(rawName);
+    const exact = clientList.find(c => normalizeClientKey(c.name) === targetNorm);
+    if (exact) return exact;
+
+    const targetAlpha = normalizeClientAlphaNum(rawName);
+    if (targetAlpha) {
+      const alphaMatch = clientList.find(c => normalizeClientAlphaNum(c.name) === targetAlpha);
+      if (alphaMatch) return alphaMatch;
+    }
+
+    const targetBase = stripClientParens(rawName);
+    if (targetBase && targetBase.length >= 2) {
+      const baseMatches = clientList.filter(c => stripClientParens(c.name) === targetBase);
+      if (baseMatches.length === 1) return baseMatches[0];
+    }
+
+    return undefined;
+  };
+
+  const enrichQueuedTicketClients = async (list: QueuedActivity[], empCode: string) => {
+    if (!empCode || !Array.isArray(list) || list.length === 0) return;
+
+    const clientOneName = normalizeClientKey(clients.find(c => c.id === 1)?.name || "");
+
+    const missingIds = Array.from(
+      new Set(
+        list
+          .filter(item => {
+            if (
+              item.type !== "ticket" ||
+              !item.referenceId ||
+              manuallyEditedClientIdsRef.current.has(item.id) ||
+              ticketClientMapRef.current[String(item.referenceId).trim()]
+            ) {
+              return false;
+            }
+            const itemName = item.clientName?.trim() || "";
+            if (!itemName) return true;
+            if (Number(item.clientId) === 1 && (!clientOneName || normalizeClientKey(itemName) === clientOneName)) {
+              return true;
+            }
+            return false;
+          })
+          .map(item => String(item.referenceId).trim())
+      )
+    );
+
+    if (missingIds.length === 0) return;
+
+    const targetIds = new Set(missingIds);
+    const resolved: Record<string, { clientName: string; clientId?: number }> = {};
+
+    const parsePayloadRows = (data: any): any[] => {
+      let parsed = data;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          return [];
+        }
+      }
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          return [];
+        }
+      }
+      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed?.Table)) return parsed.Table;
+      if (Array.isArray(parsed?.table)) return parsed.table;
+      return [];
+    };
+
+    const collectRows = (rows: any[]) => {
+      for (const r of rows) {
+        if (!r) continue;
+        const isArr = Array.isArray(r);
+        const tid = isArr
+          ? [r[1], r[0]].map(v => String(v ?? "").trim()).find(v => v && targetIds.has(v)) || ""
+          : String(r.TICKETID || r.TicketID || r.ticketId || "").trim();
+        if (!tid || !targetIds.has(tid) || resolved[tid]) continue;
+
+        const cName = String(
+          isArr ? (r[2] || "") : (r.Client || r.CLIENT || r.client || r.Client_Name || "")
+        ).trim();
+        const cId = isArr
+          ? 0
+          : Number(r.ClientID || r.ClientId || r.Client_Id || r.CLIENTID || 0);
+
+        if (cName || (!isNaN(cId) && cId > 0)) {
+          resolved[tid] = {
+            clientName: cName,
+            clientId: !isNaN(cId) && cId > 0 ? cId : undefined
+          };
+        }
+      }
+    };
+
+    const allResolved = () => missingIds.every(id => Boolean(resolved[id]));
+
+    setIsResolvingTicketClients(true);
+    try {
+      const headers = getAuthHeaders();
+      const dFrom = moment().subtract(90, "days").format("MM-DD-YYYY");
+      const dTo = moment().format("MM-DD-YYYY");
+
+      const endpoints: string[] = [
+        `${baseUrl}/Tickets/LOADEMPTASKSLIST?empcode=${encodeURIComponent(empCode)}&CLIENTID=0&PROJECTID=0&_nocache=${Date.now()}`,
+        `${baseUrl}/Tickets/Load_LOADSUPPORTTICKETS_DateWise_FromTo?ClientID=0&ProjectID=0&Date=${dFrom}&ToDate=${dTo}&status=C&EMPCODE=${encodeURIComponent(empCode)}`,
+        `${baseUrl}/Tickets/Load_AllSupportTickets?Date=${dFrom}&ToDate=${dTo}&status=C&ClientID=0&ProjectID=0`,
+        `${baseUrl}/Tickets/Load_LOADSUPPORTTICKETS_DateWise_FromTo?ClientID=0&ProjectID=0&Date=${dFrom}&ToDate=${dTo}&status=C&EMPCODE=0`
+      ];
+
+      for (const url of endpoints) {
+        if (allResolved()) break;
+        try {
+          const res = await axios.get(url, { headers, timeout: 10000 });
+          const rows = parsePayloadRows(res.data);
+          collectRows(rows);
+        } catch (err) {
+          console.warn("[WorkReports] Ticket client lookup failed for endpoint:", url, err);
+        }
+      }
+
+      if (Object.keys(resolved).length > 0) {
+        ticketClientMapRef.current = { ...ticketClientMapRef.current, ...resolved };
+        setTicketClientMap({ ...ticketClientMapRef.current });
+      }
+    } finally {
+      setIsResolvingTicketClients(false);
+    }
+  };
+
   const loadQueue = async () => {
     let empCode = "";
     try {
@@ -296,9 +449,60 @@ const WorkReports: React.FC = () => {
     }
     const list = await workReportQueueService.fetchQueuedActivities(empCode);
     setQueuedActivities(list);
+    void enrichQueuedTicketClients(list, empCode);
+  };
+
+  const resolveTicketClientInfo = (
+    item: QueuedActivity
+  ): { clientId: number; clientName: string; isMatched: boolean } => {
+    if (manuallyEditedClientIdsRef.current.has(item.id)) {
+      const num = Number(item.clientId);
+      if (!isNaN(num) && num > 0) {
+        return {
+          clientId: num,
+          clientName: item.clientName || clients.find(c => c.id === num)?.name || "",
+          isMatched: clients.some(c => c.id === num)
+        };
+      }
+    }
+
+    const refKey = item.referenceId ? String(item.referenceId).trim() : "";
+    const lookup = refKey ? (ticketClientMap[refKey] || ticketClientMapRef.current[refKey]) : undefined;
+    const ticketClientName = lookup?.clientName?.trim() || item.clientName?.trim() || "";
+
+    const matchedByName = findExactClientMatch(ticketClientName, clients);
+    if (matchedByName) {
+      return { clientId: matchedByName.id, clientName: matchedByName.name, isMatched: true };
+    }
+
+    if (lookup?.clientId && lookup.clientId > 0) {
+      const matchedByLookupId = clients.find(c => c.id === lookup.clientId);
+      if (matchedByLookupId) {
+        return { clientId: matchedByLookupId.id, clientName: matchedByLookupId.name, isMatched: true };
+      }
+    }
+
+    const itemCid = Number(item.clientId);
+    if (!isNaN(itemCid) && itemCid > 0 && clients.length > 0) {
+      const byItemCid = clients.find(c => c.id === itemCid);
+      if (byItemCid) {
+        if (ticketClientName) {
+          if (findExactClientMatch(ticketClientName, [byItemCid])) {
+            return { clientId: byItemCid.id, clientName: byItemCid.name, isMatched: true };
+          }
+        } else if (itemCid !== 1) {
+          return { clientId: byItemCid.id, clientName: byItemCid.name, isMatched: true };
+        }
+      }
+    }
+
+    return { clientId: 0, clientName: ticketClientName, isMatched: false };
   };
 
   const resolveItemClientId = (item: QueuedActivity): number => {
+    if (item.type === "ticket") {
+      return resolveTicketClientInfo(item).clientId;
+    }
     // 1. Valid numeric clientId on item
     if (item.clientId !== undefined && item.clientId !== null && item.clientId !== "") {
       const num = Number(item.clientId);
@@ -345,6 +549,7 @@ const WorkReports: React.FC = () => {
   };
 
   const handleUpdateItemClient = (id: string, newClientId: number, newClientName: string) => {
+    manuallyEditedClientIdsRef.current.add(id);
     let empCode = "";
     try {
       const u = JSON.parse(localStorage.getItem("user") || "{}");
@@ -376,7 +581,18 @@ const WorkReports: React.FC = () => {
   useEffect(() => {
     loadQueue();
     const handleQueueUpdated = () => {
-      setQueuedActivities([...workReportQueueService.getQueuedActivities()]);
+      const updated = [...workReportQueueService.getQueuedActivities()];
+      setQueuedActivities(updated);
+      if (updated.some(item => item.type === "ticket")) {
+        let code = "";
+        try {
+          const u = JSON.parse(localStorage.getItem("user") || "{}");
+          code = u?.empCode || u?.EmpCode || _user?.empCode || _user?.EmpCode || "";
+        } catch {
+          code = _user?.empCode || _user?.EmpCode || "";
+        }
+        void enrichQueuedTicketClients(updated, code);
+      }
       if (!canViewAllEmployees) {
         checkPendingTasksDailyUpdates();
       }
@@ -1016,6 +1232,7 @@ const WorkReports: React.FC = () => {
       }
 
       setSubmitProgress({ current: 0, total: activeQueue.length });
+      await enrichQueuedTicketClients(activeQueue, empCode);
 
       // Check pending tasks if employee
       const shouldCheckPending = !canViewAllEmployees && bypassPendingCheck !== true;
@@ -1044,6 +1261,13 @@ const WorkReports: React.FC = () => {
         setSubmittingStepText(`Submitting ${itemLabel} (${i + 1} of ${activeQueue.length}): ${item.title}...`);
 
         const itemClientId = resolveItemClientId(item);
+        if (item.type === "ticket" && (!itemClientId || itemClientId <= 0)) {
+          failedItems.push({
+            item,
+            error: `Could not resolve client for ${item.title}`
+          });
+          continue;
+        }
         const itemLoc = item.workLocation || "In-House";
         const itemText = item.remarks
           ? `${item.title}: ${item.description}\nDetails: ${item.remarks}`
@@ -1918,7 +2142,8 @@ const WorkReports: React.FC = () => {
                     </div>
                     {queuedActivities.map((item) => {
                       const currentLoc = item.workLocation || "In-House";
-                      const currentClientId = resolveItemClientId(item);
+                      const ticketClientInfo = item.type === "ticket" ? resolveTicketClientInfo(item) : null;
+                      const currentClientId = ticketClientInfo ? ticketClientInfo.clientId : resolveItemClientId(item);
                       return (
                         <div key={item.id} className={`wr-queue-item-card wr-queue-type-${item.type}`}>
                           <div className="wr-qi-content">
@@ -1957,21 +2182,43 @@ const WorkReports: React.FC = () => {
                                 <label className="wr-qi-ctrl-label">
                                   <Building size={11} /> Client:
                                 </label>
-                                <select
-                                  className="wr-qi-client-select"
-                                  value={currentClientId}
-                                  onChange={(e) => {
-                                    const newCid = Number(e.target.value);
-                                    const match = clients.find(c => c.id === newCid);
-                                    handleUpdateItemClient(item.id, newCid, match ? match.name : "");
-                                  }}
-                                >
-                                  {clients.map(c => (
-                                    <option key={c.id} value={c.id}>
-                                      {c.name}
-                                    </option>
-                                  ))}
-                                </select>
+                                {item.type === "ticket" ? (
+                                  <span
+                                    title={ticketClientInfo?.clientName || ""}
+                                    style={{
+                                      display: "inline-block",
+                                      background: "#f8fafc",
+                                      border: "1px solid #e2e8f0",
+                                      borderRadius: "6px",
+                                      padding: "3px 10px",
+                                      fontSize: "12px",
+                                      fontWeight: 600,
+                                      color: "#1e293b",
+                                      cursor: "default",
+                                      userSelect: "text"
+                                    }}
+                                  >
+                                    {ticketClientInfo?.clientName ||
+                                      (isResolvingTicketClients ? "Loading client..." : "—")}
+                                  </span>
+                                ) : (
+                                  <select
+                                    className="wr-qi-client-select"
+                                    value={currentClientId}
+                                    onChange={(e) => {
+                                      const newCid = Number(e.target.value);
+                                      if (!newCid) return;
+                                      const match = clients.find(c => c.id === newCid);
+                                      handleUpdateItemClient(item.id, newCid, match ? match.name : "");
+                                    }}
+                                  >
+                                    {clients.map(c => (
+                                      <option key={c.id} value={c.id}>
+                                        {c.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
                               </div>
 
                               <div className="wr-qi-ctrl-group">
