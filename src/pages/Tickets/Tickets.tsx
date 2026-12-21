@@ -110,7 +110,7 @@ export default function Tickets() {
   }), [fromDate, toDate]);
 
   useEffect(() => {
-    const supportRoles = ["1524", "1509", "1532", "1501", "1520", "1539", "1547"];
+    const supportRoles = ["1524", "1509", "1532", "1501", "1520", "1539", "1547", "1595"];
     if (supportRoles.includes(EMP_CODE)) {
       setShowSupportPanel(true);
     }
@@ -300,16 +300,16 @@ export default function Tickets() {
             </div>
             <div className="page-wr-header-right">
               <div style={{ display: 'flex', gap: '12px' }}>
-                <button 
-                  className="dbase-tickets-btn dbase-tickets-btn-secondary" 
+                <button
+                  className="dbase-tickets-btn dbase-tickets-btn-secondary"
                   onClick={() => history.push("/tickets/ticketdata")}
                   style={{ background: 'rgba(255, 255, 255, 0.15)', color: 'white', border: '1px solid rgba(255,255,255,0.3)', padding: '8px 16px', borderRadius: '12px', height: '40px' }}
                 >
                   <Download size={18} />
                   <span className="hidden-mobile">Export</span>
                 </button>
-                <button 
-                  className="dbase-tickets-btn dbase-tickets-btn-primary" 
+                <button
+                  className="dbase-tickets-btn dbase-tickets-btn-primary"
                   onClick={() => history.push("/tickets/raisedticket")}
                   style={{ background: 'white', color: 'var(--ion-color-primary)', border: 'none', padding: '8px 16px', borderRadius: '12px', height: '40px', fontWeight: 'bold' }}
                 >
