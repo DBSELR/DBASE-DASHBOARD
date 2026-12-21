@@ -109,7 +109,7 @@ const TEMPLATES = [
     body: "Please be informed of an important update regarding office operations. Check details in dashboard.",
     category: "Announcement",
     priority: "Normal",
-    actionUrl: "/dashboard"
+    actionUrl: "/home"
   },
   {
     name: "🚨 Urgent Alert",

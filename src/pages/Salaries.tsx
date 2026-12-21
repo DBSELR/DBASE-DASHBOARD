@@ -560,6 +560,13 @@ const Salaries: React.FC = () => {
     }
   };
 
+  const formatAddDaysValue = (val: any): string => {
+    if (val === null || val === undefined || val === "") return "";
+    const num = Number(val);
+    if (isNaN(num)) return String(val);
+    return String(Number(num.toFixed(8)));
+  };
+
   // ==========================
   // API 9: LOAD ADJUSTMENTS
   // ==========================
@@ -577,10 +584,11 @@ const Salaries: React.FC = () => {
       const mappedData = res.data.map((item: any) => ({
         Empcode: item[0],
         Empname: item[1],
-        Add_Days: item[3],
+        Add_Days: formatAddDaysValue(item[3]),
         Remarks: item[4],
         Advance: item[5],
         Advance_Ded: item[6],
+        GrossSal: Number(item[7]) || 0,
       }));
 
       setDt_SalAdjust(mappedData);
@@ -1072,6 +1080,9 @@ const UpdateAdjustmentField = async (
                                   empName: x.Empname,
                                   currentAddDays: x.Add_Days,
                                   currentRemarks: x.Remarks,
+                                  grossSal: x.GrossSal || 0,
+                                  monthDays: SalMY ? moment(SalMY).daysInMonth() : 30,
+                                  monthLabel: SalMY ? moment(SalMY).format("MMM-YYYY") : "",
                                 });
                                 setIsAdjModalOpen(true);
                               }}

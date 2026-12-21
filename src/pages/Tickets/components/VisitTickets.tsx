@@ -1427,6 +1427,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
       {
         owner: string;
         ownerLabel: string;
+        visitorCodes: Set<string>;
         isLeft: boolean;
         state: "pending" | "handling" | "left";
       }
@@ -1435,6 +1436,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
     Object.keys(byClient).forEach((k) => {
       const vs = byClient[k];
       const owners = new Set<string>();
+      const visitorCodes = new Set<string>();
       const peopleByCode: Record<string, string> = {};
       let allLeft = vs.length > 0;
 
@@ -1442,7 +1444,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
         const vid = String(v?.visit_ID ?? v?.Visit_ID ?? 0);
         const seededOwner = String(v?.FollowUp_By ?? v?.followUp_By ?? "").trim();
         const resolvedOwner = String(followupBy[vid] ?? seededOwner).trim();
-        if (resolvedOwner) owners.add(resolvedOwner);
+        if (resolvedOwner) {
+          owners.add(resolvedOwner);
+          visitorCodes.add(resolvedOwner);
+        }
 
         const rowLeft = Object.prototype.hasOwnProperty.call(leftSaved, vid)
           ? leftSaved[vid] === "LEFT"
@@ -1455,7 +1460,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
             const label = emp.trim();
             if (!label) return;
             const code = label.indexOf("-") > 0 ? label.slice(0, label.indexOf("-")).trim() : label;
-            if (code && !peopleByCode[code]) peopleByCode[code] = label;
+            if (code) {
+              visitorCodes.add(code);
+              if (!peopleByCode[code]) peopleByCode[code] = label;
+            }
           });
       });
 
@@ -1467,7 +1475,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
           ? "handling"
           : "pending";
 
-      meta[k] = { owner, ownerLabel, isLeft: allLeft, state };
+      meta[k] = { owner, ownerLabel, visitorCodes, isLeft: allLeft, state };
     });
 
     return meta;
@@ -1481,15 +1489,18 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
   /**
    * Who may add or edit follow-ups on a college:
    * - 1501 (isFollowupAdmin): always has full access to every college.
-   * - The main "Being followed up by" employee assigned to this college.
-   * - Other employees: read-only + basic viewing/filtering options only.
+   * - The assigned "Being followed up by" employee for this college.
+   * - Everyone who was on any visit for this college.
    */
   const canAddFollowupForClient = (clientName?: string | null, fallbackVisits?: VisitTicket[]) => {
     if (isFollowupAdmin) return true;
     if (!currentEmpCode) return false;
     const meta = collegeMetaOf(clientName);
     const owner = meta?.owner || (fallbackVisits ? groupOwnerOf(fallbackVisits) : "");
-    return Boolean(owner) && owner === currentEmpCode;
+    if (Boolean(owner) && owner === currentEmpCode) return true;
+    if (meta?.visitorCodes?.has(currentEmpCode)) return true;
+    if (fallbackVisits && fallbackVisits.some((v) => wasOnVisit(v, currentEmpCode))) return true;
+    return false;
   };
 
   // Filter visits client-side by applied project and applied date range
@@ -3672,8 +3683,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                     collegeMeta?.ownerLabel ||
                     visitorsOf(collegeVisits).find((pp) => pp.code === collegeOwner)?.label ||
                     collegeOwner;
-                  const canAddCollegeFollowup =
-                    isFollowupAdmin || (Boolean(collegeOwner) && collegeOwner === currentEmpCode);
+                  const canAddCollegeFollowup = canAddFollowupForClient(group.client, collegeVisits);
 
                   return (
                     <div
@@ -4017,8 +4027,8 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                         it opens, both above the timeline - not inside it,
                         where the scroll box would carry them off as soon
                         as the history was longer than the screen.
-                        +Add follow-up is shown ONLY to 1501 or the main
-                        "Being followed up by" employee for this college. */}
+                        +Add follow-up is shown to 1501, the assigned owner,
+                        and everyone who was on a visit for this college. */}
                     {grouped && !folded && (() => {
                       const aKey = getVisitKey(newestVisitOf(collegeVisits));
                       const open = getRowFeedback(aKey).draftOpen;
@@ -4534,8 +4544,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                     canEditThis
                                       ? "Reopen this follow-up"
                                       : !canAddCollegeFollowup
-                                        ? "Only the assigned follow-up employee can edit follow-ups"
-                                        : "Recorded on an earlier day - add a new follow-up instead"
+                                        ? "Only employees on this visit or the assigned follow-up owner can edit follow-ups"
+                                        : isEditableToday(f) && f.createdBy && f.createdBy !== currentEmpCode
+                                          ? "Recorded by another employee - add a new follow-up instead"
+                                          : "Recorded on an earlier day - add a new follow-up instead"
                                   }
                                 >
                                   <span className="visit-followup-date">
@@ -5073,8 +5085,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                   editable
                                     ? "Reopen this follow-up"
                                     : !canAddCollegeFollowup
-                                      ? "Only the assigned follow-up employee can edit follow-ups"
-                                      : "Recorded on an earlier day - add a new follow-up instead"
+                                      ? "Only employees on this visit or the assigned follow-up owner can edit follow-ups"
+                                      : isEditableToday(f) && f.createdBy && f.createdBy !== currentEmpCode
+                                        ? "Recorded by another employee - add a new follow-up instead"
+                                        : "Recorded on an earlier day - add a new follow-up instead"
                                 }
                               >
                                 <div className="ct-head">
@@ -5255,7 +5269,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                             {rowFeedback.followups.length > 0 && (
                               <div className="visit-followup-history">
                                 {rowFeedback.followups.map((f, fi) => {
-                                  const canAddRow = canAddFollowupForClient(item.client_Name);
+                                  const canAddRow = canAddFollowupForClient(item.client_Name, [item]);
                                   const canEditRow =
                                     isEditableToday(f) &&
                                     canAddRow &&
@@ -5271,8 +5285,10 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                       canEditRow
                                         ? "Reopen this follow-up"
                                         : !canAddRow
-                                          ? "Only the assigned follow-up employee can edit follow-ups"
-                                          : "Recorded on an earlier day - add a new follow-up instead"
+                                          ? "Only employees on this visit or the assigned follow-up owner can edit follow-ups"
+                                          : isEditableToday(f) && f.createdBy && f.createdBy !== currentEmpCode
+                                            ? "Recorded by another employee - add a new follow-up instead"
+                                            : "Recorded on an earlier day - add a new follow-up instead"
                                     }
                                   >
                                     <span className="visit-followup-date">
@@ -5342,7 +5358,7 @@ const VisitTickets: React.FC<VisitTicketsProps> = ({ only, embedded }) => {
                                       </button>
                                     ))}
 
-                                    {section === "followups" && canAddFollowupForClient(item.client_Name) && (
+                                    {section === "followups" && canAddFollowupForClient(item.client_Name, [item]) && (
                                       <button
                                         type="button"
                                         className="visit-followup-add"

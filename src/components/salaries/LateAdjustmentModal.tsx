@@ -17,6 +17,9 @@ export interface LateAdjustmentData {
   empName: string;
   currentAddDays: string | number;
   currentRemarks: string;
+  grossSal?: number;
+  monthDays?: number;
+  monthLabel?: string;
 }
 
 interface LateAdjustmentModalProps {
@@ -67,10 +70,31 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
   if (!isOpen || !data) return null;
 
   // Exact 8-hour workday minute calculation (8 hours = 480 mins = 1.0 day)
+  // Keep 8 decimal places to match SQL DECIMAL(12,8) without rounding loss (e.g. 210 / 480 = 0.4375 exact)
   const getMinuteValue = (mins: number | ""): number => {
     if (typeof mins !== "number" || mins <= 0) return 0;
-    return Number((mins / 480).toFixed(3));
+    return Number((mins / 480).toFixed(8));
   };
+
+  const formatDaysDisplay = (val: number, maxDecimals = 6): string => {
+    const cleaned = Number(val.toFixed(maxDecimals));
+    return cleaned === 0 ? "0" : String(cleaned);
+  };
+
+  const formatINR = (val: number, maxDecimals = 4): string => {
+    const cleaned = Number(val.toFixed(maxDecimals));
+    return cleaned.toLocaleString("en-IN", {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: maxDecimals,
+    });
+  };
+
+  // Employee salary rates derived from GrossSal
+  const grossSal = Number(data.grossSal) || 0;
+  const monthDays = data.monthDays && data.monthDays > 0 ? data.monthDays : 30;
+  const dailyRate = grossSal > 0 ? grossSal / monthDays : 0;
+  const hourlyRate = dailyRate / 8;
+  const perMinuteRate = hourlyRate / 60;
 
   // Helper to generate a clean, composite auto-remark
   const buildAutoRemark = (
@@ -82,12 +106,12 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
 
     const parsed = parseFloat(dStr);
     if (dStr !== "" && !isNaN(parsed) && parsed !== 0) {
-      const formatted = parsed > 0 ? `+${parsed}` : `${parsed}`;
+      const formatted = parsed > 0 ? `+${formatDaysDisplay(parsed)}` : `${formatDaysDisplay(parsed)}`;
       parts.push(`${formatted} Day${Math.abs(parsed) !== 1 ? "s" : ""}`);
     }
 
     if (typeof mins === "number" && mins > 0) {
-      const val = Number((mins / 480).toFixed(3));
+      const val = formatDaysDisplay(mins / 480, 5);
       if (mode === "deduct") {
         parts.push(`Late ${mins}m (-${val}d)`);
       } else {
@@ -106,18 +130,27 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
   let netDays = 0;
   if (minutes !== "" && typeof minutes === "number" && minutes > 0) {
     if (minuteMode === "deduct") {
-      netDays = Number((parsedManualDays - minuteVal).toFixed(3));
+      netDays = Number((parsedManualDays - minuteVal).toFixed(8));
     } else {
-      netDays = Number((parsedManualDays + minuteVal).toFixed(3));
+      netDays = Number((parsedManualDays + minuteVal).toFixed(8));
     }
   } else {
-    netDays = manualDays !== "" ? Number(parsedManualDays.toFixed(3)) : 0;
+    netDays = manualDays !== "" ? Number(parsedManualDays.toFixed(8)) : 0;
   }
+
+  // Exact rupee adjustment preview (matches SQL: Add_Days * DaySal)
+  const manualAmount = parsedManualDays * dailyRate;
+  const minutesAmount =
+    typeof minutes === "number" && minutes > 0
+      ? (minuteMode === "deduct" ? -1 : 1) * (minutes * perMinuteRate)
+      : 0;
+  const exactAdjustmentAmount = manualAmount + minutesAmount;
 
   // Determine display string for final output
   let finalDaysStr = "";
   if (minutes !== "" || manualDays !== "") {
-    finalDaysStr = netDays !== 0 ? (netDays > 0 ? `+${netDays}` : `${netDays}`) : "0";
+    const cleanDisplay = formatDaysDisplay(netDays, 6);
+    finalDaysStr = netDays !== 0 ? (netDays > 0 ? `+${cleanDisplay}` : `${cleanDisplay}`) : "0";
   }
 
   // Handle Preset Minutes Click
@@ -148,7 +181,7 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
   // Handle Day Presets
   const handleDayPreset = (val: number) => {
     const current = parseFloat(manualDays) || 0;
-    const updated = Number((current + val).toFixed(2));
+    const updated = Number((current + val).toFixed(8));
     const nextDaysStr = updated > 0 ? `+${updated}` : `${updated}`;
     setManualDays(nextDaysStr);
     if (autoRemark) {
@@ -240,7 +273,7 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
                 {minutes !== "" && typeof minutes === "number" && minutes > 0 ? (
                   <span>
                     Base: {manualDays || "0"}d {minuteMode === "deduct" ? "− Late:" : "+ OT:"}{" "}
-                    {minutes}m ({minuteMode === "deduct" ? `-${minuteVal}d` : `+${minuteVal}d`})
+                    {minutes}m ({minuteMode === "deduct" ? `-${formatDaysDisplay(minuteVal, 6)}d` : `+${formatDaysDisplay(minuteVal, 6)}d`})
                   </span>
                 ) : (
                   <span>
@@ -248,6 +281,15 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
                   </span>
                 )}
               </div>
+              {grossSal > 0 && (
+                <div className="late-preview-amount">
+                  Exact Amount:{" "}
+                  <strong>
+                    {exactAdjustmentAmount > 0 ? "+" : exactAdjustmentAmount < 0 ? "-" : ""}₹
+                    {formatINR(Math.abs(exactAdjustmentAmount), 3)}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <div className="late-preview-value-box">
@@ -259,6 +301,28 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Employee Salary Rate Breakdown */}
+          {grossSal > 0 && (
+            <div className="late-rate-strip">
+              <div className="late-rate-item">
+                <span className="late-rate-label">GrossSal</span>
+                <span className="late-rate-val">₹{formatINR(grossSal, 2)}</span>
+              </div>
+              <div className="late-rate-item">
+                <span className="late-rate-label">Daily ({monthDays}d)</span>
+                <span className="late-rate-val">₹{formatINR(dailyRate, 3)}</span>
+              </div>
+              <div className="late-rate-item">
+                <span className="late-rate-label">Per Hr (8h)</span>
+                <span className="late-rate-val">₹{formatINR(hourlyRate, 3)}</span>
+              </div>
+              <div className="late-rate-item">
+                <span className="late-rate-label">Per Min</span>
+                <span className="late-rate-val">₹{formatINR(perMinuteRate, 4)}</span>
+              </div>
+            </div>
+          )}
 
           {/* Section 1: Minutes Calculator (Deduct Late OR Add Extra/OT) */}
           <div className="late-section">
@@ -290,14 +354,14 @@ export const LateAdjustmentModal: React.FC<LateAdjustmentModalProps> = ({
             {/* Quick minute buttons */}
             <div className="late-chips-grid">
               {[
-                { mins: 30, sub: "0.063d" },
-                { mins: 45, sub: "0.094d" },
+                { mins: 30, sub: "0.0625d" },
+                { mins: 45, sub: "0.09375d" },
                 { mins: 60, sub: "0.125d (1h)" },
-                { mins: 90, sub: "0.188d (1.5h)" },
-                { mins: 120, sub: "0.250d (2h)" },
+                { mins: 90, sub: "0.1875d (1.5h)" },
+                { mins: 120, sub: "0.25d (2h)" },
                 { mins: 180, sub: "0.375d (3h)" },
-                { mins: 240, sub: "0.500d (Half)" },
-                { mins: 480, sub: "1.000d (Full)" },
+                { mins: 240, sub: "0.5d (Half)" },
+                { mins: 480, sub: "1d (Full)" },
               ].map((item) => (
                 <button
                   key={item.mins}
