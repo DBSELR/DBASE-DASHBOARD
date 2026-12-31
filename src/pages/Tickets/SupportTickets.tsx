@@ -64,7 +64,7 @@ export default function SupportTickets({ apiBase, empCode, pIncharge, onCountCha
     return e.EmpName.toLowerCase().includes(term) || e.EmpCode.toLowerCase().includes(term);
   });
 
-  const isTL = ['1524', '1532', '1501', '1520', '1539', '1547'].includes(empCode) || pIncharge === 'INCHARGE_BEAT' || pIncharge === 'INCHARGE_BOAT' || pIncharge === 'PM';
+  const isTL = ['1524', '1532', '1501', '1520', '1539', '1547','1595'].includes(empCode) || pIncharge === 'INCHARGE_BEAT' || pIncharge === 'INCHARGE_BOAT' || pIncharge === 'PM';
   const isTM = empCode === '1509' || empCode === '1532';
 
   const imageBase = `${apiBase}img/Tickets/`;

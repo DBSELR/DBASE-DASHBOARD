@@ -46,7 +46,7 @@ const getCollegeDisplay = (remarks: any, subject: any) => {
   return "";
 };
 
-const ADMIN_CODES = ['1507', '1509', '1532', '1501', '1540', '1504'];
+const ADMIN_CODES = ['1507', '1509', '1532', '1501', '1540', '1504', '1595'];
 
 const normalizeStatus = (s: any): string => {
   const str = String(s || '').trim().toUpperCase();
