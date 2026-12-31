@@ -2153,6 +2153,8 @@ const EmpProfile: React.FC = () => {
         setShowTeamAllowance(true);
         // Only prefill suggestion if current value is not already set from tbl_Employee
         setFormData((prev) => {
+          // The form may have moved on to another (or a new) employee meanwhile
+          if (String(prev._Ecode ?? "").trim() !== String(empCode ?? "").trim()) return prev;
           const current = prev._teamAllowance;
           const hasSaved = current && current !== "0" && current !== "0.00" && current !== "";
           return {
@@ -2169,11 +2171,13 @@ const EmpProfile: React.FC = () => {
     }
   };
 
+  // Edit only: a new employee starts at 0. Without this check it also ran on
+  // every keystroke in the Employee Code box while registering.
   useEffect(() => {
-    if (showRegisterModal && formData._Ecode && (!formData._teamAllowance || formData._teamAllowance === "0" || formData._teamAllowance === "0.00")) {
+    if (showRegisterModal && isEditMode && formData._Ecode && (!formData._teamAllowance || formData._teamAllowance === "0" || formData._teamAllowance === "0.00")) {
       fetchTeamAllowance(formData._Ecode);
     }
-  }, [showRegisterModal, formData._Ecode]);
+  }, [showRegisterModal, isEditMode, formData._Ecode]);
 
   const fetchUserProfile = async (empCode: string) => {
     console.group(`[EmpProfile] fetchUserProfile (${empCode})`);
@@ -2975,7 +2979,7 @@ const EmpProfile: React.FC = () => {
       _PFNo: "",
       _dayDA: "0",
       _hourDA: "0",
-      _teamAllowance: "",
+      _teamAllowance: "0",
       _Project: "",
       _LocationType: "",
       _Location1: "",

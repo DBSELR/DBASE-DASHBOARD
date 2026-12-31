@@ -2144,6 +2144,11 @@ const WorkReports: React.FC = () => {
                       const currentLoc = item.workLocation || "In-House";
                       const ticketClientInfo = item.type === "ticket" ? resolveTicketClientInfo(item) : null;
                       const currentClientId = ticketClientInfo ? ticketClientInfo.clientId : resolveItemClientId(item);
+                      const canPickTicketClient =
+                        !!ticketClientInfo &&
+                        clients.length > 0 &&
+                        !isResolvingTicketClients &&
+                        (!ticketClientInfo.isMatched || manuallyEditedClientIdsRef.current.has(item.id));
                       return (
                         <div key={item.id} className={`wr-queue-item-card wr-queue-type-${item.type}`}>
                           <div className="wr-qi-content">
@@ -2182,7 +2187,7 @@ const WorkReports: React.FC = () => {
                                 <label className="wr-qi-ctrl-label">
                                   <Building size={11} /> Client:
                                 </label>
-                                {item.type === "ticket" ? (
+                                {item.type === "ticket" && !canPickTicketClient ? (
                                   <span
                                     title={ticketClientInfo?.clientName || ""}
                                     style={{
@@ -2212,6 +2217,11 @@ const WorkReports: React.FC = () => {
                                       handleUpdateItemClient(item.id, newCid, match ? match.name : "");
                                     }}
                                   >
+                                    {canPickTicketClient && !currentClientId && (
+                                      <option value={0}>
+                                        Select client ({ticketClientInfo?.clientName || "not set"})
+                                      </option>
+                                    )}
                                     {clients.map(c => (
                                       <option key={c.id} value={c.id}>
                                         {c.name}
